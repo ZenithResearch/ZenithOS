@@ -165,6 +165,8 @@ Permissions required:
 
 The output is a local capture artifact. Later extraction into a vault/Hub graph is a downstream process, not part of the capture feature itself.
 
+See [`docs/capture-privacy.md`](docs/capture-privacy.md) for the current storage, retention, consent, deletion, and downstream handoff boundaries.
+
 ### UI shell: `Sources/ZenithOSUI/`
 
 `ZenithOSUIApp.swift` creates the main SwiftUI scene, injects shared `HubStore` and inference status objects, and registers command menus.

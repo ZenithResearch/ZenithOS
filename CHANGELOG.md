@@ -6,6 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 ## [Unreleased]
 
 ### Added
+- Documented FaceTime/audio capture storage, indefinite retention, third-party consent duties, current deletion limits, and the private-by-default Hub handoff boundary — gives operators an evidence-based privacy contract while coordinated consent and disposal controls are implemented.
 - Added a live Hub runtime config operator panel — lets ZenithOS inspect manifest-backed env/secret status, check model-profile connectivity, validate STT configuration, save safe non-secret model overrides, and expose ElevenLabs token rotation only when Hub advertises a safe one-shot provider-secret write target.
 - Added configurable Hub artifact mounts and Hub-served artifact fallback previews for typed case slot files — lets operators preview Hub runtime artifacts from mounted data directories first, then authenticated Hub content endpoints when no mount resolves.
 - Established ZenithOS as a standalone repository under `~/repos` — separates the SwiftUI operator app from the vault workspace so it can have its own remote, CI, and review boundary.
