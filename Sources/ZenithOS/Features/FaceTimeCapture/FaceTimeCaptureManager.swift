@@ -1,5 +1,6 @@
 import AVFoundation
 import ScreenCaptureKit
+import ZenithCaptureCore
 import ZenithCaptureLifecycle
 
 // MARK: - Per-stream callback bridge
@@ -155,6 +156,7 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         case noDisplay
         case micConverter
         case audioDestinationExists(String)
+        case storageAuthorizationMissing
 
         var errorDescription: String? {
             switch self {
@@ -168,18 +170,23 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
                 return "The microphone audio converter could not be created"
             case let .audioDestinationExists(filename):
                 return "The audio destination already exists: \(filename)"
+            case .storageAuthorizationMissing:
+                return "The capture storage authorization is missing"
             }
         }
     }
 
     private final class CaptureAttempt {
         let token: CaptureAttemptToken
+        let captureID: CaptureID
         let callDate: Date
-        let youURL: URL
-        let remoteURL: URL
+        let youDestination: CaptureAudioDestination
+        let remoteDestination: CaptureAudioDestination
         let streamBridge: CaptureSCBridge
 
         var pendingAudioURLs: [URL] = []
+        var audioOwnershipByURL: [URL: CaptureAudioOwnership] = [:]
+        var storageAuthorization: CaptureStorageAuthorization?
         var audioEngine: AVAudioEngine?
         var audioEngineObserver: Any?
         var micTapInstalled = false
@@ -197,17 +204,39 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         private var stopOutcomes: [Int: Bool] = [:]
         private var stopOutcomeWaiters: [Int: [CheckedContinuation<Bool, Never>]] = [:]
 
+        func rememberPendingAudioURL(_ url: URL) {
+            let normalized = url.standardizedFileURL
+            if !pendingAudioURLs.contains(where: { $0.standardizedFileURL == normalized }) {
+                pendingAudioURLs.append(url)
+            }
+        }
+
+        func rememberAudioOwnership(_ ownership: CaptureAudioOwnership) {
+            rememberPendingAudioURL(ownership.url)
+            audioOwnershipByURL[ownership.url.standardizedFileURL] = ownership
+        }
+
+        func audioOwnership(for url: URL) -> CaptureAudioOwnership? {
+            audioOwnershipByURL[url.standardizedFileURL]
+        }
+
+        var unownedAudioURLs: [URL] {
+            pendingAudioURLs.filter { audioOwnership(for: $0) == nil }
+        }
+
         init(
             token: CaptureAttemptToken,
+            captureID: CaptureID,
             callDate: Date,
-            youURL: URL,
-            remoteURL: URL,
+            youDestination: CaptureAudioDestination,
+            remoteDestination: CaptureAudioDestination,
             streamBridge: CaptureSCBridge
         ) {
             self.token = token
+            self.captureID = captureID
             self.callDate = callDate
-            self.youURL = youURL
-            self.remoteURL = remoteURL
+            self.youDestination = youDestination
+            self.remoteDestination = remoteDestination
             self.streamBridge = streamBridge
         }
 
@@ -275,6 +304,7 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
 
     @Published private(set) var state: State = .idle
     @Published private(set) var lastTranscriptURL: URL?
+    @Published private(set) var lastCaptureBundle: CaptureArtifactBundle?
     @Published private(set) var incompleteCaptureURLs: [URL] = []
     @Published private(set) var statusMessage: String = "Idle"
 
@@ -283,6 +313,8 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
     private var lifecycle = CaptureLifecycleMachine()
     private var currentAttempt: CaptureAttempt?
     private var lifecycleTask: Task<Void, Never>?
+    private let storageLayout = CaptureStorageLayout.standard
+    private lazy var capturePersistence = CapturePersistence(layout: storageLayout)
 
     var needsTerminationPreparation: Bool {
         lifecycleTask != nil || state.blocksNormalTermination
@@ -298,10 +330,18 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         guard canStartCapture else { return }
 
         let token = CaptureAttemptToken()
+        let captureID = CaptureID(rawValue: token.rawValue)
         let callDate = Date()
-        let slug = slugDate(callDate)
-        let youURL = VaultConfig.audioDir.appendingPathComponent("facetime-\(slug)-you.wav")
-        let remoteURL = VaultConfig.audioDir.appendingPathComponent("facetime-\(slug)-remote.wav")
+        let youDestination = storageLayout.audioDestination(
+            captureID: captureID,
+            callDate: callDate,
+            role: .you
+        )
+        let remoteDestination = storageLayout.audioDestination(
+            captureID: captureID,
+            callDate: callDate,
+            role: .remote
+        )
         let bridge = CaptureSCBridge(attemptToken: token) { [weak self] token, stream, error in
             Task { @MainActor [weak self] in
                 await self?.systemSourceStopped(token: token, stream: stream, error: error)
@@ -309,9 +349,10 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         }
         let attempt = CaptureAttempt(
             token: token,
+            captureID: captureID,
             callDate: callDate,
-            youURL: youURL,
-            remoteURL: remoteURL,
+            youDestination: youDestination,
+            remoteDestination: remoteDestination,
             streamBridge: bridge
         )
 
@@ -494,15 +535,16 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
     private func beginCapture(_ attempt: CaptureAttempt) async throws {
         try ensureStarting(attempt)
         try Task.checkCancellation()
-        try FileManager.default.createDirectory(
-            at: VaultConfig.audioDir,
-            withIntermediateDirectories: true
+        attempt.storageAuthorization = try capturePersistence.prepareForRecording(
+            captureID: attempt.captureID,
+            callDate: attempt.callDate,
+            destinations: [attempt.youDestination, attempt.remoteDestination]
         )
 
         let targetFormat = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1)!
         let micRecorder = try makeOwnedRecorder(
             attempt: attempt,
-            url: attempt.youURL,
+            url: attempt.youDestination.stagingURL,
             format: targetFormat
         )
         attempt.youRecorder = micRecorder
@@ -521,19 +563,27 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         format: AVAudioFormat
     ) throws -> AudioRecorder {
         try ensureStarting(attempt)
+        guard let storageAuthorization = attempt.storageAuthorization else {
+            throw CaptureStartError.storageAuthorizationMissing
+        }
+        try capturePersistence.revalidateStorageAuthorization(storageAuthorization)
         let fileManager = FileManager.default
         guard !fileManager.fileExists(atPath: url.path) else {
             throw CaptureStartError.audioDestinationExists(url.lastPathComponent)
         }
 
         do {
+            try capturePersistence.revalidateStorageAuthorization(storageAuthorization)
             let recorder = try AudioRecorder(url: url, format: format)
-            attempt.pendingAudioURLs.append(url)
+            attempt.rememberPendingAudioURL(url)
+            let ownership = try capturePersistence.captureAudioOwnership(
+                at: url,
+                storageAuthorization: storageAuthorization
+            )
+            attempt.rememberAudioOwnership(ownership)
             return recorder
         } catch {
-            if fileManager.fileExists(atPath: url.path) {
-                attempt.pendingAudioURLs.append(url)
-            }
+            attempt.rememberPendingAudioURL(url)
             throw error
         }
     }
@@ -669,7 +719,7 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         try ensureStarting(attempt)
         let recorder = try makeOwnedRecorder(
             attempt: attempt,
-            url: attempt.remoteURL,
+            url: attempt.remoteDestination.stagingURL,
             format: targetFormat
         )
 
@@ -799,7 +849,7 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
                 markIncomplete(
                     attempt: attempt,
                     reason: "System-stream shutdown lost attempt ownership",
-                    includePersistencePaths: false
+                    persistenceResidualURLs: []
                 )
                 return .incomplete
             }
@@ -842,57 +892,105 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         systemResult: (url: URL, duration: Double)?
     ) -> CaptureSettlement {
 
-        var audioFiles: [AudioFile] = []
+        var audioFiles: [CapturedAudioFile] = []
         if let (url, duration) = micResult {
-            audioFiles.append(AudioFile(url: url, speaker: "you", duration: duration))
+            guard url.standardizedFileURL == attempt.youDestination.stagingURL.standardizedFileURL else {
+                markIncomplete(
+                    attempt: attempt,
+                    reason: "Microphone recorder returned an unexpected staging path",
+                    persistenceResidualURLs: []
+                )
+                return .incomplete
+            }
+            guard let ownership = attempt.audioOwnership(for: url) else {
+                markIncomplete(
+                    attempt: attempt,
+                    reason: "Microphone output has no recorder-created ownership",
+                    persistenceResidualURLs: [url]
+                )
+                return .incomplete
+            }
+            audioFiles.append(CapturedAudioFile(
+                destination: attempt.youDestination,
+                duration: duration,
+                ownership: ownership
+            ))
         }
         if let (url, duration) = systemResult {
-            audioFiles.append(AudioFile(url: url, speaker: "remote", duration: duration))
+            guard url.standardizedFileURL == attempt.remoteDestination.stagingURL.standardizedFileURL else {
+                markIncomplete(
+                    attempt: attempt,
+                    reason: "System recorder returned an unexpected staging path",
+                    persistenceResidualURLs: []
+                )
+                return .incomplete
+            }
+            guard let ownership = attempt.audioOwnership(for: url) else {
+                markIncomplete(
+                    attempt: attempt,
+                    reason: "System output has no recorder-created ownership",
+                    persistenceResidualURLs: [url]
+                )
+                return .incomplete
+            }
+            audioFiles.append(CapturedAudioFile(
+                destination: attempt.remoteDestination,
+                duration: duration,
+                ownership: ownership
+            ))
         }
 
         guard audioFiles.count == 2 else {
             markIncomplete(
                 attempt: attempt,
                 reason: "Both source files could not be finalized",
-                includePersistencePaths: false
+                persistenceResidualURLs: []
+            )
+            return .incomplete
+        }
+
+        guard let storageAuthorization = attempt.storageAuthorization else {
+            markIncomplete(
+                attempt: attempt,
+                reason: "Capture storage authorization was lost",
+                persistenceResidualURLs: []
             )
             return .incomplete
         }
 
         do {
-            let transcriptURL = try TranscriptWriter.write(
+            let bundle = try capturePersistence.persist(
+                captureID: attempt.captureID,
                 segments: [],
                 audioFiles: audioFiles,
                 callDate: attempt.callDate,
-                remoteLabel: remoteLabel
+                remoteLabel: remoteLabel,
+                storageAuthorization: storageAuthorization
             )
-            lastTranscriptURL = transcriptURL
+            lastCaptureBundle = bundle
+            lastTranscriptURL = bundle.transcriptURL
             incompleteCaptureURLs = []
-            statusMessage = "Saved → \(transcriptURL.lastPathComponent) (2 audio files)"
+            statusMessage = "Saved → \(bundle.transcriptURL.lastPathComponent) (2 audio files)"
             return .complete
         } catch {
+            let residualURLs = (error as? CapturePersistenceError)?.residualURLs ?? []
             markIncomplete(
                 attempt: attempt,
                 reason: "Transcript/index persistence failed: \(error.localizedDescription)",
-                includePersistencePaths: true
+                persistenceResidualURLs: residualURLs
             )
             return .incomplete
         }
     }
 
     private func discardFinalized(_ attempt: CaptureAttempt) -> CaptureSettlement {
-        let fileManager = FileManager.default
-        var failures: [URL] = []
-        for url in attempt.pendingAudioURLs where fileManager.fileExists(atPath: url.path) {
-            do {
-                try fileManager.removeItem(at: url)
-            } catch {
-                failures.append(url)
-            }
-        }
-
-        guard failures.isEmpty else {
-            incompleteCaptureURLs = failures
+        let cleanup = capturePersistence.discardCapturedAudio(
+            ownerships: Array(attempt.audioOwnershipByURL.values),
+            unownedURLs: attempt.unownedAudioURLs,
+            storageAuthorization: attempt.storageAuthorization
+        )
+        guard cleanup.isComplete else {
+            incompleteCaptureURLs = cleanup.residualURLs
             return .incomplete
         }
         incompleteCaptureURLs = []
@@ -902,19 +1000,13 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
     private func markIncomplete(
         attempt: CaptureAttempt,
         reason: String,
-        includePersistencePaths: Bool
+        persistenceResidualURLs: [URL]
     ) {
         let fileManager = FileManager.default
         var paths = attempt.pendingAudioURLs.filter {
             fileManager.fileExists(atPath: $0.path)
         }
-        if includePersistencePaths {
-            let transcript = transcriptURL(for: attempt.callDate)
-            if fileManager.fileExists(atPath: transcript.path) {
-                paths.append(transcript)
-            }
-            paths.append(URL(fileURLWithPath: VaultConfig.dbPath))
-        }
+        paths.append(contentsOf: persistenceResidualURLs)
         incompleteCaptureURLs = uniqueURLs(paths)
         statusMessage = "\(reason). Recovery required: \(pathList(incompleteCaptureURLs))"
     }
@@ -936,7 +1028,7 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         let failure = await attempt.streamShutdown?.failureDescription
             ?? "the framework returned an unknown stop error"
         return "\(prefix): \(failure). Capture remains active; retry shutdown. "
-            + "Owned paths: \(pathList(incompleteCaptureURLs))"
+            + "Recovery paths: \(pathList(incompleteCaptureURLs))"
     }
 
     private func pathList(_ urls: [URL]) -> String {
@@ -947,16 +1039,5 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
     private func uniqueURLs(_ urls: [URL]) -> [URL] {
         var seen = Set<String>()
         return urls.filter { seen.insert($0.standardizedFileURL.path).inserted }
-    }
-
-    private func transcriptURL(for date: Date) -> URL {
-        VaultConfig.transcriptsDir
-            .appendingPathComponent("facetime-\(slugDate(date)).md")
-    }
-
-    private func slugDate(_ date: Date) -> String {
-        let formatter = DateFormatter()
-        formatter.dateFormat = "yyyy-MM-dd-HHmm"
-        return formatter.string(from: date)
     }
 }

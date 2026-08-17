@@ -1,5 +1,6 @@
 import AVFoundation
 import Speech
+import ZenithCaptureCore
 
 // Wraps SFSpeechRecognizer with a rolling recognition task.
 // SFSpeechRecognizer tasks time out after ~60s — this restarts automatically.

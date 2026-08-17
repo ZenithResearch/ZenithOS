@@ -6,14 +6,15 @@ person. It covers the `ZenithOS` menu-bar daemon, not the separate Hub runtime.
 
 The implementation references below are the source of truth:
 
-- [`VaultConfig.swift`](../Sources/ZenithOS/Shared/VaultConfig.swift) defines the
-  local storage roots.
+- [`CaptureModels.swift`](../Sources/ZenithCaptureCore/CaptureModels.swift)
+  defines the injectable storage layout, capture UUID, staging destinations,
+  and completed artifact bundle.
 - [`FaceTimeCaptureManager.swift`](../Sources/ZenithOS/Features/FaceTimeCapture/FaceTimeCaptureManager.swift)
   starts and stops the microphone and system-output recorders.
-- [`TranscriptWriter.swift`](../Sources/ZenithOS/Features/FaceTimeCapture/TranscriptWriter.swift)
-  writes the capture note and indexes the note and audio in SQLite.
-- [`AssetStore.swift`](../Sources/ZenithOS/Shared/AssetStore.swift) defines the
-  local asset index.
+- [`CapturePersistence.swift`](../Sources/ZenithCaptureCore/CapturePersistence.swift)
+  stages and publishes the capture note and audio as one recovery-aware unit.
+- [`AssetStore.swift`](../Sources/ZenithCaptureCore/AssetStore.swift) defines the
+  checked SQLite index and its legacy-schema migration.
 
 This document covers the privacy contract and the implemented consent and
 active-recording controls for
@@ -42,11 +43,12 @@ Both recorders must initialize and start before the manager enters its
 `recording` state. They are configured for mono 16 kHz WAV files. If either
 source cannot start, the system stream reports an unexpected stop, or a
 microphone reconfiguration cannot restart, ZenithOS fails closed: it stops both
-sources, closes and attempts to remove files owned by that attempt, and writes
-no capture note or index row. Cleanup failures remain visible and block further
-recording and normal termination. After a successful session is stopped,
-ZenithOS writes an `unprocessed` Markdown note with participant labels, audio
-paths relative to `~/claude-hub`, durations, and links to both WAV files.
+sources, closes and attempts ownership-checked cleanup of files created by that
+attempt, and writes no capture note or index row. Cleanup failures remain
+visible and block further recording and normal termination. After a successful
+session is stopped, ZenithOS writes an `unprocessed` Markdown note with
+participant labels, audio paths relative to `~/claude-hub`, durations, and
+links to both WAV files.
 
 The capture manager currently passes an empty segment list to the transcript
 writer. It does not transcribe speech during the capture. A
@@ -56,24 +58,23 @@ recognition request does not require on-device recognition. Therefore,
 ZenithOS must not claim that current or future post-processing is necessarily
 offline merely because capture files begin on the local machine.
 
-ZenithOS does not define a destination for a post-processed transcript. The
-`VaultConfig` source comment says the transcript inbox is "picked up by
-`/extract` during sessions," but there is no `/extract` implementation,
-invocation, output path, or post-processing contract in this repository. An
-explicit operator invocation is required by this policy; that requirement is
-not a claim that any existing external `/extract` workflow has been verified.
+ZenithOS does not define a destination for a post-processed transcript and has
+no `/extract` implementation, invocation, output path, or post-processing
+contract in this repository. An explicit operator invocation is required by
+this policy; that requirement is not a claim that any external `/extract`
+workflow has been verified.
 
 ## Local storage and retention
 
-The default root is `~/claude-hub`. The paths are fixed by `VaultConfig` in the
-current implementation.
+The default root is `~/claude-hub`. `CaptureStorageLayout` makes the roots
+injectable for tests while the production manager uses that default layout.
 
 | Data | Default path | Contents |
 |---|---|---|
-| Capture note | `~/claude-hub/capture/transcripts/facetime-<date>-<time>.md` | Participant labels, capture time, status, and audio paths and durations; the current writer receives no speech segments |
-| Microphone audio | `~/claude-hub/assets/audio/facetime-<date>-<time>-you.wav` | Raw local microphone audio |
-| System audio | `~/claude-hub/assets/audio/facetime-<date>-<time>-remote.wav` | Raw system output captured from the selected display |
-| Asset index | `~/claude-hub/assets/assets.db` | Relative paths, timestamps, source, speaker role, processing status, relationships, and durations |
+| Capture note | `~/claude-hub/capture/transcripts/facetime-<date>-<time>-<capture-uuid>.md` | Participant labels, capture time, status, and audio paths and durations; the current writer receives no speech segments |
+| Microphone audio | `~/claude-hub/assets/audio/facetime-<date>-<time>-<capture-uuid>-you.wav` | Raw local microphone audio |
+| System audio | `~/claude-hub/assets/audio/facetime-<date>-<time>-<capture-uuid>-remote.wav` | Raw system output captured from the selected display |
+| Asset index | `~/claude-hub/assets/assets.db` | Capture UUIDs, relative paths, timestamps, source, speaker role, processing status, relationships, and durations |
 | Post-processed transcript | Not defined by ZenithOS | Any external processor must define and disclose its own destination and retention policy before use |
 
 These are ordinary local files. ZenithOS does not add application-level
@@ -86,32 +87,87 @@ The default retention period is **indefinite**. Capture status values such as
 `unprocessed` or `transcribed` do not trigger expiration. There is currently no
 automatic age limit, quota cleanup, or scheduled deletion.
 
-### Filename collision and failed-start warning
+### Capture identity, publication, and recovery
 
-Capture filenames have only minute-level resolution (`yyyy-MM-dd-HHmm`). The
-capture manager now refuses to open a WAV destination that already exists and
-its failure cleanup tracks only files created by the current attempt. This
-prevents a same-minute retry from claiming an existing WAV as disposable
-partial output. It does not provide a unique capture identity for the Markdown
-note or SQLite rows. The SQLite schema still makes `path` unique and inserts
-with `INSERT OR IGNORE`, so reused or manually inconsistent paths can retain
-metadata from an earlier file and leave asset relationships stale or
-misleading.
+The in-memory attempt UUID is also the persistent capture ID. It appears in
+the Markdown and WAV filenames and in the nullable `assets.capture_id` column,
+so captures started in the same minute remain distinct. Opening an existing
+database migrates that column and its index inside an idempotent SQLite
+transaction and advances `PRAGMA user_version` to the supported schema version.
+Rows written before this migration remain valid with a NULL capture ID;
+ZenithOS does not guess identities for legacy rows. A database claiming a
+newer schema version is rejected rather than rewritten by older code, and a
+UUID that already has rows cannot be registered again.
 
-Until captures have unique identities, do not start or retry a capture in the
-same calendar minute as the preceding attempt. Wait for the minute to change
-and verify the new filenames before relying on or handing off the result. If a
-collision may have occurred, treat both the files and index records as
-unreliable and keep them out of downstream processing until manually reviewed.
+Recorders write UUID-specific hidden `.staging` WAV paths. On save,
+`ZenithCaptureCore` writes a staged Markdown note, begins a checked SQLite
+transaction, inserts the two audio rows and transcript row, validates their
+relationships, and moves each staged file to its UUID-specific final path.
+Plain `INSERT` and checked bind, step, change-count, and commit results replace
+the prior silent `INSERT OR IGNORE` behavior. Existing final paths are never
+overwritten. Capture input must contain exactly the typed `you` and `remote`
+roles, and non-finite, negative, or implausibly large durations/timestamps are
+rejected before filesystem access or integer formatting.
+
+Before recording opens a staging file, ZenithOS creates each missing storage
+directory component separately and pins its `lstat` device/inode identity and
+`realpath`. The hub root and every audio, transcript, and database parent must
+be real directories inside the resolved hub root. Symlinked components, leaf
+symlinks, directories in place of files, and paths outside the configured root
+are rejected when observed. The manager rechecks the pins immediately before
+each recorder is created, then records the new WAV's regular-file device/inode
+and exact pinned parent immediately after creation. Save requires that original
+recorder-time identity; it does not accept a replacement based on a fresh stat.
+Save-time validation also rechecks the directory pins before SQLite is opened,
+before and after every file move, and after SQLite opens. A published final must
+retain the staged file's device/inode identity under the exact pinned parent.
+
+These pathname checks detect rather than atomically prevent a concurrent swap
+in the narrow interval inside a filesystem or SQLite call. If a post-move check
+finds a replacement inode or changed parent, the index rows are rolled back and
+ZenithOS does not move or delete the unowned final; it preserves and reports the
+residual for review. A race after the database precheck can similarly leave a
+residual database file, including an empty newly created file, before the
+post-open check rejects the operation. SQLite leaf opening retains its
+no-symlink flag, but ZenithOS does not claim that the pre/post checks make
+pathname operations atomic.
+
+SQLite and filesystem renames cannot form one cross-resource atomic
+transaction. If SQLite reports a commit error, ZenithOS inspects SQLite's
+autocommit state and reconciles the exact expected IDs, types, paths, roles,
+durations, metadata, and relationships. Absent rows allow already-published
+files to move back to staging; exact committed rows plus exact final files are
+accepted as saved even when the commit call reported an error. Mixed, corrupt,
+or unknown rows cause ZenithOS to preserve every database/file artifact for
+operator reconciliation rather than attempting destructive compensation. The
+manager reports the exact surviving staging/final paths and includes
+`assets.db` only when its state is incomplete or uncertain. There remains a
+narrow process-crash or power-loss window between individual file renames and
+the SQLite commit. After an abnormal termination, inspect UUID-matched staged
+and final files together with the matching `capture_id` rows before retrying or
+handing the capture off.
 
 The destination WAV files are created before the microphone engine and system
-stream are confirmed live. A failed startup therefore attempts to close and
-remove one or both partial WAVs before returning to Idle. If the filesystem
-refuses removal, ZenithOS identifies the remaining filename, disables another
-recording, and blocks normal termination rather than treating cleanup as
-successful. The Recording state proves that both sources started; it does not
-prove that either WAV contains useful or audible content, so operators must
-still inspect both outputs.
+stream are confirmed live. Immediately after each recorder creates its file,
+ZenithOS records that file's identity. A failed startup or discard never falls
+back to deleting the original pathname. For each identity-owned partial WAV,
+it revalidates the storage pins, moves the same inode to a unique hidden path in
+the same audio directory, verifies that quarantine identity and parent, checks
+ownership once more, deletes the quarantine, and verifies it is missing. An
+already-missing original is treated as cleaned. A replacement, unknown
+identity, parent change, or surviving move/removal failure is preserved and its
+actual original or quarantine path is reported; another recording and normal
+termination remain blocked. A path created when recorder ownership could not
+be captured is treated as unowned and is never deleted automatically.
+
+The randomized quarantine name and repeated checks sharply narrow the cleanup
+race, but pathname removal is not a kernel-level compare-and-unlink operation.
+They cannot atomically prevent a malicious replacement made inside the final
+removal system call. A remove call that reports an error is accepted only when
+the pinned parent remains valid and both the original and quarantine are
+confirmed absent; otherwise cleanup remains incomplete. The Recording state
+proves that both sources started; it does not prove that either WAV contains
+useful or audible content, so operators must still inspect both outputs.
 
 ### Current deletion behavior
 
@@ -127,11 +183,10 @@ in-app deletion action. Until coordinated deletion is implemented:
    exports, or downstream processing according to those systems' policies.
 
 Moving the Markdown and WAV files does **not** remove their rows or relationship
-metadata from `assets.db`. The current `AssetStore` has insert, status-update,
-and link operations, but no deletion operation. Raw SQLite editing is not a
-supported operator workflow because it can leave broken relationships or
-delete unrelated captures. Complete in-app disposal, including index cleanup,
-remains required before issue #17 can close.
+metadata from `assets.db`. The current `AssetStore` has no deletion operation.
+Raw SQLite editing is not a supported operator workflow because it can leave
+broken relationships or delete unrelated captures. Complete in-app disposal,
+including index cleanup, remains required before issue #17 can close.
 
 ## Consent and active-capture indication
 
@@ -159,20 +214,19 @@ operator's legal or organizational duties. The operator must still:
 After confirmation, ZenithOS enters **Starting** while it opens both required
 sources. It reports **Recording** only after the microphone and system-output
 stream have both started. A startup failure, an unexpected system-stream stop,
-or a failed microphone reconfiguration stops both sources, closes and attempts
-to remove the two partial WAV files, and creates no transcript note or index
-row for that failed session. If the filesystem refuses to remove a partial
-file, ZenithOS reports its filename, disables another recording, and blocks
-normal termination rather than treating cleanup as successful.
+or a failed microphone reconfiguration stops both sources and runs the
+ownership-checked quarantine cleanup described above. It creates no transcript
+note or index row for that failed session. Any unowned or surviving partial
+path is reported, another recording is disabled, and normal termination is
+blocked rather than treating cleanup as successful.
 
 The floating HUD is forced visible and cannot be hidden while capture is
 starting, recording, or stopping. Its timer starts only in the Recording state.
 Each start also receives an in-memory attempt UUID. Microphone observers,
 system-stream callbacks, recorders, and owned partial paths are bound to that
 attempt, so a delayed callback from an older stream cannot stop, append to, or
-delete a newer attempt. This UUID is a runtime generation guard; it is not yet
-the persistent unique capture identity required to replace minute-based
-filenames.
+delete a newer attempt. The same UUID now names the staged and final files and
+indexes all three asset rows as one persistent capture bundle.
 
 One awaitable lifecycle task owns an attempt from startup through its terminal
 save or discard operation. The manager does not return to Idle or allow another
@@ -196,18 +250,18 @@ or discard intent.
 
 When the application is asked to quit, it lets an operator-requested stop
 finish saving; a session that is merely starting or recording is stopped and
-its partial WAV files are discarded before termination. If those files cannot
-be removed, termination is cancelled and ZenithOS displays the failing
-filenames so the failure is not silent.
+its partial WAV files go through ownership-checked quarantine cleanup before
+termination. If any file is unowned or cannot be verified and removed,
+termination is cancelled and ZenithOS displays the recovery paths.
 
-If both sources stop but `TranscriptWriter` cannot finish the Markdown/index
-write, ZenithOS retains the WAV files and any transcript or asset-index path
-involved, enters **Incomplete**, disables another recording, and blocks normal
-termination. **Reveal Incomplete Capture** opens the surviving recovery files
-in Finder. Because the current writer can update SQLite before its final
-Markdown write, operators must treat the listed WAVs and `assets.db` as one
-incomplete bundle; ZenithOS does not silently delete or claim to roll back that
-bundle.
+If both sources stop but persistence cannot finish, ZenithOS enters
+**Incomplete**, disables another recording, and blocks normal termination.
+**Reveal Incomplete Capture** opens only the surviving UUID-bound recovery
+paths reported by the persistence layer. Successful compensation normally
+leaves the two staged WAVs for recovery and no capture rows. A failed
+compensation can instead leave a mix of staged/final paths or uncertain index
+rows; the status identifies those residuals rather than treating the capture
+as saved or silently deleting it.
 
 ## Private-by-default handoff boundary
 
@@ -225,12 +279,11 @@ The operator must audit and govern those external paths separately. The dock
 application also has separate Hub clients for operator workflows, but the
 capture feature does not call them.
 
-`VaultConfig` describes the transcript inbox as being picked up by `/extract`,
-but that is comment-level direction to an external workflow, not verified
-runtime behavior. This policy requires `/extract`, another post-processor, or
-a Hub import to be invoked explicitly. Before use, the actual external tool
-must be inspected to establish its destination, network behavior, access
-controls, retention, and whether the content should be shared at all.
+There is no automatic `/extract` integration in the capture implementation.
+This policy requires `/extract`, another post-processor, or a Hub import to be
+invoked explicitly. Before use, the actual external tool must be inspected to
+establish its destination, network behavior, access controls, retention, and
+whether the content should be shared at all.
 
 ### Promotion policy
 
@@ -271,8 +324,9 @@ ZenithOS commit, macOS version, and result of each check.
       the HUD menu action cannot hide it, and the HUD can be moved without being
       dismissed.
 - [ ] Deny microphone permission, then separately deny Screen Recording
-      permission. Confirm each start fails closed, both partial WAV paths are
-      removed, and no Markdown note or SQLite index row is created.
+      permission. Confirm each start fails closed, every identity-owned partial
+      WAV is removed through quarantine, any unowned path is reported, and no
+      Markdown note or SQLite index row is created.
 - [ ] Play audio from a non-FaceTime application on the captured display and
       confirm the system-output WAV can include it. This verifies the disclosure
       is not falsely scoped to FaceTime.
@@ -285,8 +339,9 @@ ZenithOS commit, macOS version, and result of each check.
       `~/claude-hub` and resolves to the intended WAV without escaping that
       root.
 - [ ] Quit once while Starting or Recording and confirm the unfinished WAV
-      files are discarded before exit. Quit once after selecting Stop and
-      confirm the in-progress save finishes before exit.
+      files pass ownership-checked quarantine cleanup before exit. Quit once
+      after selecting Stop and confirm the in-progress save finishes before
+      exit.
 - [ ] Inject a system-stream stop failure. Confirm the state becomes Incomplete
       Active, the HUD cannot be hidden, the stream and system recorder remain
       owned, no new capture can start, and normal quit retries once then remains

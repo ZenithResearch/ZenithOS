@@ -23,6 +23,15 @@ LIFECYCLE_TESTS = (
 PRIVACY_DOC = (ROOT / "docs" / "capture-privacy.md").read_text()
 PACKAGE = (ROOT / "Package.swift").read_text()
 CI = (ROOT / ".github" / "workflows" / "ci.yml").read_text()
+CAPTURE_MODELS = (
+    ROOT / "Sources" / "ZenithCaptureCore" / "CaptureModels.swift"
+).read_text()
+CAPTURE_PERSISTENCE = (
+    ROOT / "Sources" / "ZenithCaptureCore" / "CapturePersistence.swift"
+).read_text()
+ASSET_STORE = (
+    ROOT / "Sources" / "ZenithCaptureCore" / "AssetStore.swift"
+).read_text()
 
 
 def _body(source: str, start: str, end: str) -> str:
@@ -73,7 +82,14 @@ def test_cleanup_owns_only_current_attempt_files_and_writes_no_transcript():
     recorder = _body(MANAGER, "private func makeOwnedRecorder", "private func ensureCurrent")
     assert "try ensureStarting(attempt)" in recorder
     assert "guard !fileManager.fileExists(atPath: url.path)" in recorder
-    assert "attempt.pendingAudioURLs.append(url)" in recorder
+    assert "attempt.rememberPendingAudioURL(url)" in recorder
+    assert "capturePersistence.captureAudioOwnership(" in recorder
+    assert "attempt.rememberAudioOwnership(ownership)" in recorder
+    assert recorder.index("let recorder = try AudioRecorder") < recorder.index(
+        "attempt.rememberPendingAudioURL(url)"
+    ) < recorder.index("capturePersistence.captureAudioOwnership(")
+    catch_body = recorder[recorder.index("} catch {") :]
+    assert "attempt.rememberPendingAudioURL(url)" in catch_body
 
     terminal = _body(
         MANAGER,
@@ -87,9 +103,21 @@ def test_cleanup_owns_only_current_attempt_files_and_writes_no_transcript():
     assert terminal.index("if stopped") < terminal.index("finalizeStoppedSystem(attempt)")
 
     discard = _body(MANAGER, "private func discardFinalized", "private func markIncomplete")
-    assert "for url in attempt.pendingAudioURLs" in discard
-    assert "fileManager.removeItem(at: url)" in discard
+    assert "capturePersistence.discardCapturedAudio(" in discard
+    assert "ownerships: Array(attempt.audioOwnershipByURL.values)" in discard
+    assert "unownedURLs: attempt.unownedAudioURLs" in discard
+    assert "storageAuthorization: attempt.storageAuthorization" in discard
+    assert "fileManager.removeItem" not in discard
     assert "TranscriptWriter.write" not in discard
+
+    session = _body(MANAGER, "private func runCaptureSession", "@discardableResult")
+    assert 'requestTerminal(\n                        .discard' in session
+    assert "completeTerminalOperation(" in session
+    assert "case .discard:\n                    return discardFinalized(attempt)" in MANAGER
+    termination = _body(MANAGER, "func prepareForTermination", "// MARK: - One-task lifecycle")
+    assert ".discard," in termination
+    assert "await task.value" in termination
+    assert '"Recovery paths:' in MANAGER
 
 
 def test_hud_cannot_hide_while_capture_is_active():
@@ -126,16 +154,56 @@ def test_termination_awaits_the_owner_task_and_blocks_incomplete_persistence():
         "private func finishAndPersist",
         "private func discardFinalized",
     )
-    assert "TranscriptWriter.write" in persistence
+    assert "capturePersistence.persist" in persistence
+    assert "captureID: attempt.captureID" in persistence
+    assert "lastCaptureBundle = bundle" in persistence
     assert "markIncomplete(" in persistence
     assert "return .incomplete" in persistence
-    assert "VaultConfig.dbPath" in MANAGER
+    assert "persistenceResidualURLs: residualURLs" in persistence
     assert "Reveal Incomplete Capture" in FEATURE
+
+
+def test_attempt_uuid_is_the_persistent_filename_and_database_identity():
+    startup = _body(MANAGER, "func startCapture()", "func stopCapture()")
+    assert "let captureID = CaptureID(rawValue: token.rawValue)" in startup
+    assert "storageLayout.audioDestination(" in startup
+    assert "role: .you" in startup
+    assert "role: .remote" in startup
+    assert "public let captureID: CaptureID" in CAPTURE_MODELS
+    assert "<capture-uuid>" in PRIVACY_DOC
+
+    assert "capture_id        TEXT" in ASSET_STORE
+    assert "ALTER TABLE assets ADD COLUMN capture_id TEXT" in ASSET_STORE
+    assert "PRAGMA user_version" in ASSET_STORE
+    assert "supportedSchemaVersion" in ASSET_STORE
+    assert "newer than supported" in ASSET_STORE
+    assert "BEGIN IMMEDIATE" in ASSET_STORE
+    assert "INSERT OR IGNORE" not in ASSET_STORE
+    assert "sqlite3_step(statement)" in ASSET_STORE
+    assert "guard result == SQLITE_DONE" in ASSET_STORE
+
+
+def test_persistence_contract_stages_quotes_and_reports_owned_residuals():
+    assert 'appendingPathComponent(".\\(filename).staging")' in CAPTURE_MODELS
+    assert "try store.registerCapture(draft)" in CAPTURE_PERSISTENCE
+    assert "publishedMoves.reversed()" in CAPTURE_PERSISTENCE
+    assert "CapturePersistenceError" in CAPTURE_PERSISTENCE
+    assert "residualURLs" in CAPTURE_PERSISTENCE
+    assert 'case 0x0A: encoded += "\\\\n"' in CAPTURE_PERSISTENCE
+    assert "cannot form one cross-resource atomic" in PRIVACY_DOC
+    assert "sqlite3_get_autocommit" in ASSET_STORE
+    assert "committedAfterReportedError" in ASSET_STORE
+    assert "case let .indeterminate" in CAPTURE_PERSISTENCE
+    assert "fileIdentity(at:" in CAPTURE_PERSISTENCE
+    assert "exactly one you and one remote" in CAPTURE_PERSISTENCE
+    assert "maximumCaptureSeconds" in CAPTURE_PERSISTENCE
 
 
 def test_real_swift_lifecycle_tests_cover_interleaving_invariants_and_run_in_ci():
     assert 'name: "ZenithCaptureLifecycle"' in PACKAGE
     assert 'name: "ZenithCaptureLifecycleTests"' in PACKAGE
+    assert 'name: "ZenithCaptureCore"' in PACKAGE
+    assert 'name: "ZenithCaptureCoreTests"' in PACKAGE
     assert "staleAttemptCannotMutateNewAttempt" in LIFECYCLE_TESTS
     assert "firstTerminalIntentWins" in LIFECYCLE_TESTS
     assert "startupDiscardRequiresSettlement" in LIFECYCLE_TESTS

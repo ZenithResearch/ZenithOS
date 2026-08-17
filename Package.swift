@@ -11,10 +11,17 @@ let package = Package(
             name: "ZenithCaptureLifecycle",
             path: "Sources/ZenithCaptureLifecycle"
         ),
+        .target(
+            name: "ZenithCaptureCore",
+            path: "Sources/ZenithCaptureCore",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
+        ),
         // Menu bar daemon — no dock icon
         .executableTarget(
             name: "ZenithOS",
-            dependencies: ["ZenithCaptureLifecycle"],
+            dependencies: ["ZenithCaptureCore", "ZenithCaptureLifecycle"],
             path: "Sources/ZenithOS",
             swiftSettings: [
                 .unsafeFlags(["-framework", "ScreenCaptureKit"], .when(platforms: [.macOS]))
@@ -43,6 +50,14 @@ let package = Package(
             name: "ZenithCaptureLifecycleTests",
             dependencies: ["ZenithCaptureLifecycle"],
             path: "Tests/ZenithCaptureLifecycleTests"
+        ),
+        .testTarget(
+            name: "ZenithCaptureCoreTests",
+            dependencies: ["ZenithCaptureCore"],
+            path: "Tests/ZenithCaptureCoreTests",
+            linkerSettings: [
+                .linkedLibrary("sqlite3")
+            ]
         ),
     ]
 )
