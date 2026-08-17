@@ -336,7 +336,9 @@ def test_privacy_documentation_matches_the_implemented_control_boundaries():
     assert "forced visible and cannot be hidden" in PRIVACY_DOC
     assert "does not replace the\noperator's legal or organizational duties" in PRIVACY_DOC
     assert "coordinated deletion API" in PRIVACY_DOC
-    assert "does not yet provide an\nin-app deletion action" in PRIVACY_DOC
+    assert "exposes **Move Last Capture to Trash…**" in PRIVACY_DOC
+    assert "last completed capture\nknown to the current daemon process" in PRIVACY_DOC
+    assert "supplies only that bundle's\nnon-NULL capture UUID" in PRIVACY_DOC
     assert "Trash and SQLite do not form one atomic transaction" in PRIVACY_DOC
     assert "public func delete(captureID: CaptureID)" in CAPTURE_DELETION
     assert "CaptureArtifactBundle" not in _body(
