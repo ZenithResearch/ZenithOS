@@ -4,6 +4,7 @@ import Combine
 // Floating draggable HUD — always on top, no title bar, click-through background.
 // Shows recording state and elapsed time. Draggable by clicking anywhere on it.
 
+@MainActor
 final class HUDWindow: NSPanel {
 
     private let label     = NSTextField(labelWithString: "ZenithOS")
@@ -13,6 +14,7 @@ final class HUDWindow: NSPanel {
 
     private var timer: Timer?
     private var elapsed: TimeInterval = 0
+    private var allowsHiding = true
 
     var onToggle: (() -> Void)?
 
@@ -45,29 +47,65 @@ final class HUDWindow: NSPanel {
 
     // MARK: - Public
 
-    func show()  { orderFront(nil) }
-    func hide()  { orderOut(nil) }
+    func show() { orderFront(nil) }
+
+    func hide(force: Bool = false) {
+        guard force || allowsHiding else {
+            orderFront(nil)
+            return
+        }
+        orderOut(nil)
+    }
 
     func setState(_ state: FaceTimeCaptureManager.State, message: String) {
-        DispatchQueue.main.async { [weak self] in
-            guard let self else { return }
-            switch state {
-            case .idle:
-                self.button.title = "⏺  Record"
-                self.button.contentTintColor = .white
-                self.stopTimer()
-                self.timerLabel.stringValue = message == "Idle" ? "" : message
-            case .recording:
-                self.button.title = "⏹  Stop"
-                self.button.contentTintColor = .systemRed
-                self.startTimer()
-            case .stopping:
-                self.button.title = "⏳"
-                self.button.contentTintColor = .systemYellow
-                self.stopTimer()
-                self.timerLabel.stringValue = "Stopping…"
-            }
+        allowsHiding = !state.requiresVisibleHUD
+        switch state {
+        case .idle:
+            button.title = "⏺  Record"
+            button.contentTintColor = .white
+            button.isEnabled = true
+            stopTimer()
+            timerLabel.stringValue = message == "Idle" ? "" : message
+        case .starting:
+            button.title = "⏳  Starting"
+            button.contentTintColor = .systemYellow
+            button.isEnabled = false
+            stopTimer()
+            timerLabel.stringValue = "Starting…"
+        case .recording:
+            button.title = "⏹  Stop"
+            button.contentTintColor = .systemRed
+            button.isEnabled = true
+            startTimer()
+        case .stopping:
+            button.title = "⏳"
+            button.contentTintColor = .systemYellow
+            button.isEnabled = false
+            stopTimer()
+            timerLabel.stringValue = "Stopping…"
+        case .incompleteActive:
+            button.title = "⟳  Retry Stop"
+            button.contentTintColor = .systemOrange
+            button.isEnabled = true
+            stopTimer()
+            timerLabel.stringValue = message
+        case .incomplete:
+            button.title = "⚠  Recovery Required"
+            button.contentTintColor = .systemOrange
+            button.isEnabled = false
+            stopTimer()
+            timerLabel.stringValue = message
         }
+    }
+
+    func setStatusMessage(_ message: String, state: FaceTimeCaptureManager.State) {
+        guard state != .recording else { return }
+        timerLabel.stringValue = message == "Idle" ? "" : message
+    }
+
+    func setStartEnabled(_ enabled: Bool) {
+        guard allowsHiding else { return }
+        button.isEnabled = enabled
     }
 
     // MARK: - Build
@@ -112,11 +150,13 @@ final class HUDWindow: NSPanel {
         stopTimer()   // always kill any existing timer before starting a new one
         elapsed = 0
         timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
-            guard let self else { return }
-            self.elapsed += 1
-            let m = Int(self.elapsed) / 60
-            let s = Int(self.elapsed) % 60
-            self.timerLabel.stringValue = String(format: "%02d:%02d", m, s)
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.elapsed += 1
+                let m = Int(self.elapsed) / 60
+                let s = Int(self.elapsed) % 60
+                self.timerLabel.stringValue = String(format: "%02d:%02d", m, s)
+            }
         }
     }
 
