@@ -144,7 +144,7 @@ struct AssetStoreFaultHooks {
 
 /// Checked SQLite capture index. Legacy rows remain valid with a NULL
 /// `capture_id`; every newly persisted capture uses the attempt UUID.
-public final class AssetStore: CaptureAssetStoring {
+public final class AssetStore: CaptureAssetStoring, CaptureDeletionStoring {
     public static let supportedSchemaVersion: Int32 = 1
     public let databaseURL: URL
 
@@ -152,6 +152,7 @@ public final class AssetStore: CaptureAssetStoring {
     private let lock = NSRecursiveLock()
     private let faultHooks: AssetStoreFaultHooks
     private let authorization: CaptureDatabaseAuthorization
+    private var openedDatabaseIdentity: CaptureFileIdentity?
 
     public convenience init(
         databaseURL: URL,
@@ -164,10 +165,27 @@ public final class AssetStore: CaptureAssetStoring {
         )
     }
 
+    /// Opens an already-existing database without `SQLITE_OPEN_CREATE` for a
+    /// destructive operation.
+    public convenience init(
+        existingDatabaseURL: URL,
+        authorization: CaptureDatabaseAuthorization
+    ) throws {
+        try self.init(
+            databaseURL: existingDatabaseURL,
+            authorization: authorization,
+            faultHooks: .none,
+            requireExistingDatabase: true,
+            migrateIfNeeded: false
+        )
+    }
+
     init(
         databaseURL: URL,
         authorization: CaptureDatabaseAuthorization,
-        faultHooks: AssetStoreFaultHooks
+        faultHooks: AssetStoreFaultHooks,
+        requireExistingDatabase: Bool = false,
+        migrateIfNeeded: Bool = true
     ) throws {
         self.databaseURL = databaseURL.standardizedFileURL
         self.faultHooks = faultHooks
@@ -176,14 +194,15 @@ public final class AssetStore: CaptureAssetStoring {
         let canonicalDatabasePath = try Self.validateDatabaseAuthorization(
             databaseURL: self.databaseURL,
             authorization: authorization,
-            requireDatabaseFile: false
+            requireDatabaseFile: requireExistingDatabase
         )
 
+        var openFlags = SQLITE_OPEN_READWRITE | SQLITE_OPEN_FULLMUTEX | SQLITE_OPEN_NOFOLLOW
+        if !requireExistingDatabase { openFlags |= SQLITE_OPEN_CREATE }
         let result = sqlite3_open_v2(
             canonicalDatabasePath,
             &db,
-            SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX
-                | SQLITE_OPEN_NOFOLLOW,
+            openFlags,
             nil
         )
         guard result == SQLITE_OK else {
@@ -200,6 +219,7 @@ public final class AssetStore: CaptureAssetStoring {
                 authorization: authorization,
                 requireDatabaseFile: true
             )
+            openedDatabaseIdentity = try Self.regularFileIdentity(at: self.databaseURL)
         } catch {
             if let db { sqlite3_close(db) }
             db = nil
@@ -207,12 +227,12 @@ public final class AssetStore: CaptureAssetStoring {
         }
 
         do {
-            try migrateSchema()
-            _ = try Self.validateDatabaseAuthorization(
-                databaseURL: self.databaseURL,
-                authorization: authorization,
-                requireDatabaseFile: true
-            )
+            if migrateIfNeeded {
+                try migrateSchema()
+            } else {
+                try validateExistingDeletionSchema()
+            }
+            try validateOpenedDatabaseAuthorization()
         } catch {
             if let db { sqlite3_close(db) }
             db = nil
@@ -235,11 +255,7 @@ public final class AssetStore: CaptureAssetStoring {
                 detail: "capture registration requires one finite you and one finite remote row"
             )
         }
-        _ = try Self.validateDatabaseAuthorization(
-            databaseURL: databaseURL,
-            authorization: authorization,
-            requireDatabaseFile: true
-        )
+        try validateOpenedDatabaseAuthorization()
         try execute("BEGIN IMMEDIATE", operation: "begin capture transaction")
         var registration: CaptureRegistration?
         do {
@@ -292,11 +308,7 @@ public final class AssetStore: CaptureAssetStoring {
             try publishFiles()
             try faultHooks.beforeCommit?()
             try execute("COMMIT", operation: "commit capture transaction")
-            _ = try Self.validateDatabaseAuthorization(
-                databaseURL: databaseURL,
-                authorization: authorization,
-                requireDatabaseFile: true
-            )
+            try validateOpenedDatabaseAuthorization()
             do {
                 try faultHooks.afterSuccessfulCommit?(db)
             } catch {
@@ -328,6 +340,125 @@ public final class AssetStore: CaptureAssetStoring {
         return try queryRecords(whereClause: nil, bind: { _ in })
     }
 
+    func deleteCapture(
+        _ captureID: CaptureID,
+        validateStorage: () throws -> Void,
+        disposeFiles: ([StoredCaptureAsset]) -> CaptureDeletionFileDisposition
+    ) throws -> CaptureDeletionStoreOutcome {
+        lock.lock()
+        defer { lock.unlock() }
+
+        try validateOpenedDatabaseAuthorization()
+        try execute("BEGIN IMMEDIATE", operation: "begin capture deletion transaction")
+
+        let lockedSnapshot: DeletionDatabaseSnapshot
+        do {
+            lockedSnapshot = try strictDeletionSnapshot(captureID)
+        } catch {
+            return rollbackDeletionFailure(
+                error,
+                snapshot: nil,
+                files: CaptureDeletionFileDisposition()
+            )
+        }
+        let snapshot = lockedSnapshot.targetRows
+
+        guard !snapshot.isEmpty else {
+            do {
+                try execute("COMMIT", operation: "commit absent capture deletion")
+                try validateOpenedDatabaseAuthorization()
+                return .notIndexed
+            } catch {
+                return reconcileDeletionError(
+                    error,
+                    captureID: captureID,
+                    snapshot: [],
+                    externalRawRows: lockedSnapshot.externalRawRows,
+                    files: CaptureDeletionFileDisposition()
+                )
+            }
+        }
+
+        var files = disposeFiles(snapshot)
+        do {
+            try validateStorage()
+        } catch {
+            files = filesMarkingStorageChange(files, error: error)
+            return rollbackDeletionFailure(error, snapshot: snapshot, files: files)
+        }
+        let expectedPaths = snapshot.map(\.path)
+        let completionIsExact = files.completedStoredPaths.count == expectedPaths.count
+            && Set(files.completedStoredPaths).count == files.completedStoredPaths.count
+            && Set(files.completedStoredPaths) == Set(expectedPaths)
+        let completedURLs = files.movedItems.map(\.originalURL)
+            + files.alreadyMissingURLs
+        let completionEvidenceIsUnique = completedURLs.count == snapshot.count
+            && Set(completedURLs.map(\.standardizedFileURL)).count == completedURLs.count
+        guard files.failures.isEmpty,
+              !files.storageAuthorizationChanged,
+              completionIsExact,
+              completionEvidenceIsUnique
+        else {
+            let dispositionDetail: String
+            if files.storageAuthorizationChanged {
+                dispositionDetail = "file disposition reports changed storage authorization"
+            } else if files.failures.isEmpty {
+                dispositionDetail = "file disposition did not prove every locked snapshot path exactly once"
+            } else {
+                dispositionDetail = files.failures.map { "\($0.path): \($0.detail)" }
+                    .joined(separator: "; ")
+            }
+            return rollbackDeletionFailure(
+                AssetStoreError(
+                    operation: "dispose capture files",
+                    sqliteCode: SQLITE_ABORT,
+                    detail: dispositionDetail
+                ),
+                snapshot: snapshot,
+                files: files
+            )
+        }
+
+        do {
+            try validateOpenedDatabaseAuthorization()
+            try deleteCaptureRows(captureID, snapshot: snapshot)
+            guard try captureRowCount(captureID) == 0 else {
+                throw deletionCorruption("capture rows remain after checked deletion")
+            }
+            guard try rawExternalRows(captureID) == lockedSnapshot.externalRawRows else {
+                throw deletionCorruption("capture deletion changed unrelated or legacy rows")
+            }
+            try validateStorage()
+            try validateOpenedDatabaseAuthorization()
+            try faultHooks.beforeCommit?()
+            try execute("COMMIT", operation: "commit capture deletion")
+            try validateOpenedDatabaseAuthorization()
+            do {
+                try faultHooks.afterSuccessfulCommit?(db)
+            } catch {
+                return reconcileDeletionError(
+                    error,
+                    captureID: captureID,
+                    snapshot: snapshot,
+                    externalRawRows: lockedSnapshot.externalRawRows,
+                    files: files
+                )
+            }
+            return .committed(removedRowCount: snapshot.count, files: files)
+        } catch {
+            let reconciliationFiles = error is CaptureDeletionStorageValidationError
+                ? filesMarkingStorageChange(files, error: error)
+                : files
+            return reconcileDeletionError(
+                error,
+                captureID: captureID,
+                snapshot: snapshot,
+                externalRawRows: lockedSnapshot.externalRawRows,
+                files: reconciliationFiles
+            )
+        }
+    }
+
     public func schemaVersion() throws -> Int32 {
         lock.lock()
         defer { lock.unlock() }
@@ -338,6 +469,300 @@ public final class AssetStore: CaptureAssetStoring {
         case absent
         case exact
         case mixed(String)
+    }
+
+    private struct DeletionDatabaseSnapshot {
+        let targetRows: [StoredCaptureAsset]
+        let externalRawRows: [[String]]
+    }
+
+    private func filesMarkingStorageChange(
+        _ files: CaptureDeletionFileDisposition,
+        error: Error
+    ) -> CaptureDeletionFileDisposition {
+        let storagePaths = (error as? CaptureDeletionStorageValidationError)?.failedPaths
+            ?? [databaseURL.deletingLastPathComponent().path]
+        return CaptureDeletionFileDisposition(
+            movedItems: files.movedItems,
+            alreadyMissingURLs: files.alreadyMissingURLs,
+            failures: files.failures + storagePaths.map {
+                CaptureDeletionFileFailure(
+                    path: $0,
+                    detail: "storage authorization changed after file disposal: \(error.localizedDescription)"
+                )
+            },
+            completedStoredPaths: files.completedStoredPaths,
+            storageAuthorizationChanged: true
+        )
+    }
+
+    private func strictDeletionSnapshot(
+        _ captureID: CaptureID
+    ) throws -> DeletionDatabaseSnapshot {
+        let rows = try queryRecords(
+            whereClause: "capture_id = ?",
+            bind: { try self.bindText(captureID.description, to: $0, index: 1) }
+        )
+        guard !rows.isEmpty else {
+            return DeletionDatabaseSnapshot(
+                targetRows: [],
+                externalRawRows: try rawExternalRows(captureID)
+            )
+        }
+
+        guard rows.count == 3,
+              Set(rows.map(\.id)).count == rows.count,
+              rows.allSatisfy({ $0.id > 0 && $0.captureID == captureID }),
+              Set(rows.map(\.path)).count == rows.count,
+              rows.allSatisfy({ !$0.path.isEmpty })
+        else {
+            throw deletionCorruption("capture must contain three unique UUID-bound rows")
+        }
+        guard let transcript = rows.first(where: { $0.type == "transcript" }),
+              rows.filter({ $0.type == "transcript" }).count == 1
+        else {
+            throw deletionCorruption("capture must contain exactly one transcript row")
+        }
+        let audio = rows.filter { $0.type == "audio" }
+        guard audio.count == CaptureAudioRole.allCases.count,
+              Set(audio.compactMap(\.role)) == Set(CaptureAudioRole.allCases),
+              audio.allSatisfy({ $0.role != nil }),
+              rows.allSatisfy({ $0.type == "transcript" || $0.type == "audio" })
+        else {
+            throw deletionCorruption("capture must contain exactly one you and one remote audio row")
+        }
+
+        let audioIDs = audio.map(\.id)
+        let timestampFormatter = ISO8601DateFormatter()
+        let parsedTimestamp = timestampFormatter.date(from: transcript.createdAt)
+        guard transcript.source == "facetime",
+              !transcript.createdAt.isEmpty,
+              parsedTimestamp.map({ timestampFormatter.string(from: $0) })
+                == transcript.createdAt,
+              transcript.role == nil,
+              transcript.status == "unprocessed",
+              transcript.relatedNote == transcript.path,
+              transcript.duration == nil,
+              transcript.summary == nil,
+              transcript.relatedAssetIDs.count == audioIDs.count,
+              Set(transcript.relatedAssetIDs) == Set(audioIDs),
+              audio.allSatisfy({ row in
+                  row.source == "facetime"
+                      && row.status == "transcribed"
+                      && row.relatedNote == transcript.path
+                      && row.relatedAssetIDs == [transcript.id]
+                      && row.summary == nil
+                      && row.duration?.isFinite == true
+                      && row.duration! >= 0
+                      && row.duration! <= 7 * 24 * 60 * 60
+                      && row.createdAt == transcript.createdAt
+              })
+        else {
+            throw deletionCorruption("capture metadata or relationships are malformed or unsupported")
+        }
+
+        let targetIDs = Set(rows.map(\.id))
+        let targetPaths = Set(rows.map(\.path))
+        let external = try queryRecords(
+            whereClause: "capture_id IS NULL OR capture_id <> ?",
+            bind: { try self.bindText(captureID.description, to: $0, index: 1) }
+        )
+        guard external.allSatisfy({ row in
+            !targetPaths.contains(row.path)
+                && row.relatedNote.map({ !targetPaths.contains($0) }) != false
+                && targetIDs.isDisjoint(with: row.relatedAssetIDs)
+        }) else {
+            throw deletionCorruption("another asset row references the requested capture")
+        }
+        return DeletionDatabaseSnapshot(
+            targetRows: rows,
+            externalRawRows: try rawExternalRows(captureID)
+        )
+    }
+
+    private func rawExternalRows(_ captureID: CaptureID) throws -> [[String]] {
+        let quotedColumns = [
+            "id", "capture_id", "type", "path", "created_at", "source",
+            "speaker", "status", "related_note", "duration_seconds", "summary",
+            "related_asset_ids",
+        ].map { "quote(\($0))" }.joined(separator: ", ")
+        let statement = try prepare(
+            "SELECT \(quotedColumns) FROM assets "
+                + "WHERE capture_id IS NULL OR capture_id <> ? ORDER BY id",
+            operation: "prepare unrelated row snapshot"
+        )
+        defer { sqlite3_finalize(statement) }
+        try bindText(captureID.description, to: statement, index: 1)
+        var rows: [[String]] = []
+        while true {
+            let result = sqlite3_step(statement)
+            if result == SQLITE_DONE { return rows }
+            guard result == SQLITE_ROW else {
+                throw sqliteError(operation: "snapshot unrelated rows", code: result)
+            }
+            rows.append((0..<12).map { requiredText(statement, column: Int32($0)) })
+        }
+    }
+
+    private func deleteCaptureRows(
+        _ captureID: CaptureID,
+        snapshot: [StoredCaptureAsset]
+    ) throws {
+        let placeholders = snapshot.map { _ in "?" }.joined(separator: ", ")
+        let statement = try prepare(
+            "DELETE FROM assets WHERE capture_id = ? AND id IN (\(placeholders))",
+            operation: "prepare capture row deletion"
+        )
+        defer { sqlite3_finalize(statement) }
+        try bindText(captureID.description, to: statement, index: 1)
+        for (offset, row) in snapshot.enumerated() {
+            try bindInt64(row.id, to: statement, index: Int32(offset + 2))
+        }
+        let result = sqlite3_step(statement)
+        guard result == SQLITE_DONE else {
+            throw sqliteError(operation: "delete capture rows", code: result)
+        }
+        guard sqlite3_changes(db) == snapshot.count else {
+            throw AssetStoreError(
+                operation: "verify capture row deletion",
+                sqliteCode: SQLITE_CORRUPT,
+                detail: "expected \(snapshot.count) deleted rows, got \(sqlite3_changes(db))"
+            )
+        }
+    }
+
+    private func rollbackDeletionFailure(
+        _ error: Error,
+        snapshot: [StoredCaptureAsset]?,
+        files: CaptureDeletionFileDisposition
+    ) -> CaptureDeletionStoreOutcome {
+        let original = error.localizedDescription
+        do {
+            try faultHooks.beforeRollback?()
+            try execute("ROLLBACK", operation: "rollback capture deletion")
+        } catch let rollbackError {
+            return .reconciliationRequired(
+                files: files,
+                detail: "\(original); rollback failed: \(rollbackError.localizedDescription)"
+            )
+        }
+        do {
+            try validateOpenedDatabaseAuthorization()
+        } catch {
+            return .reconciliationRequired(
+                files: files,
+                detail: "\(original); storage authorization changed: \(error.localizedDescription)"
+            )
+        }
+        guard let snapshot else {
+            if files.storageAuthorizationChanged {
+                return .reconciliationRequired(
+                    files: files,
+                    detail: "\(original); filesystem storage authorization changed"
+                )
+            }
+            return .notCommitted(files: files, detail: original)
+        }
+        do {
+            let current = try queryRecords(
+                whereClause: "capture_id = ?",
+                bind: { statement in
+                    try self.bindText(
+                        snapshot.first?.captureID?.description ?? "",
+                        to: statement,
+                        index: 1
+                    )
+                }
+            )
+            guard current == snapshot else {
+                return .reconciliationRequired(
+                    files: files,
+                    detail: "\(original); rows changed while rolling back"
+                )
+            }
+            if files.storageAuthorizationChanged {
+                return .reconciliationRequired(
+                    files: files,
+                    detail: "\(original); filesystem storage authorization changed"
+                )
+            }
+            return .notCommitted(files: files, detail: original)
+        } catch {
+            return .reconciliationRequired(
+                files: files,
+                detail: "\(original); database rollback reconciliation failed: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private func reconcileDeletionError(
+        _ error: Error,
+        captureID: CaptureID,
+        snapshot: [StoredCaptureAsset],
+        externalRawRows: [[String]],
+        files: CaptureDeletionFileDisposition
+    ) -> CaptureDeletionStoreOutcome {
+        let original = error.localizedDescription
+        if sqlite3_get_autocommit(db) == 0 {
+            do {
+                try faultHooks.beforeRollback?()
+                try execute("ROLLBACK", operation: "rollback capture deletion")
+            } catch let rollbackError {
+                return .reconciliationRequired(
+                    files: files,
+                    detail: "\(original); rollback failed: \(rollbackError.localizedDescription)"
+                )
+            }
+        }
+
+        do {
+            try validateOpenedDatabaseAuthorization()
+            let current = try queryRecords(
+                whereClause: "capture_id = ?",
+                bind: { try self.bindText(captureID.description, to: $0, index: 1) }
+            )
+            guard try rawExternalRows(captureID) == externalRawRows
+            else {
+                return .reconciliationRequired(
+                    files: files,
+                    detail: "\(original); unrelated or legacy rows changed during deletion"
+                )
+            }
+            if files.storageAuthorizationChanged {
+                return .reconciliationRequired(
+                    files: files,
+                    detail: "\(original); filesystem storage authorization changed"
+                )
+            }
+            if current.isEmpty {
+                if snapshot.isEmpty { return .notIndexed }
+                return .committedAfterReportedError(
+                    removedRowCount: snapshot.count,
+                    files: files,
+                    detail: original
+                )
+            }
+            if current == snapshot {
+                return .notCommitted(files: files, detail: original)
+            }
+            return .reconciliationRequired(
+                files: files,
+                detail: "\(original); capture rows are partial or differ from the locked snapshot"
+            )
+        } catch {
+            return .reconciliationRequired(
+                files: files,
+                detail: "\(original); database reconciliation failed: \(error.localizedDescription)"
+            )
+        }
+    }
+
+    private func deletionCorruption(_ detail: String) -> AssetStoreError {
+        AssetStoreError(
+            operation: "authorize capture deletion",
+            sqliteCode: SQLITE_CORRUPT,
+            detail: detail
+        )
     }
 
     private func reconcileCommitError(
@@ -523,6 +948,28 @@ public final class AssetStore: CaptureAssetStoring {
         }
     }
 
+    private func validateExistingDeletionSchema() throws {
+        let version = try readUserVersion()
+        guard version == Self.supportedSchemaVersion else {
+            throw AssetStoreError(
+                operation: "validate deletion schema",
+                sqliteCode: SQLITE_MISMATCH,
+                detail: "deletion requires existing schema version \(Self.supportedSchemaVersion); found \(version)"
+            )
+        }
+        let requiredColumns: Set<String> = [
+            "id", "capture_id", "type", "path", "created_at", "source", "speaker",
+            "status", "related_note", "related_asset_ids", "duration_seconds", "summary",
+        ]
+        guard requiredColumns.isSubset(of: try columnNames(in: "assets")) else {
+            throw AssetStoreError(
+                operation: "validate deletion schema",
+                sqliteCode: SQLITE_CORRUPT,
+                detail: "existing assets table is missing deletion-required columns"
+            )
+        }
+    }
+
     private func readUserVersion() throws -> Int32 {
         let statement = try prepare("PRAGMA user_version", operation: "read schema version")
         defer { sqlite3_finalize(statement) }
@@ -669,7 +1116,16 @@ public final class AssetStore: CaptureAssetStoring {
                     detail: "row contains invalid non-NULL capture_id \(rawCaptureID)"
                 )
             }
-            captureID = CaptureID(rawValue: uuid)
+            let decoded = CaptureID(rawValue: uuid)
+            guard rawCaptureID == decoded.description else {
+                throw AssetStoreError(
+                    operation: "decode capture ID",
+                    sqliteCode: SQLITE_CORRUPT,
+                    detail: "row contains a non-canonical capture_id"
+                )
+            }
+            captureID = decoded
+            try validateStrictColumnTypes(statement)
         } else {
             captureID = nil
         }
@@ -692,6 +1148,27 @@ public final class AssetStore: CaptureAssetStoring {
             role = nil
         }
         return try decodeRecordRemainder(statement, captureID: captureID, role: role)
+    }
+
+    private func validateStrictColumnTypes(_ statement: OpaquePointer?) throws {
+        let requiredTextColumns: [Int32] = [1, 2, 3, 4, 5, 7, 11]
+        guard sqlite3_column_type(statement, 0) == SQLITE_INTEGER,
+              requiredTextColumns.allSatisfy({ sqlite3_column_type(statement, $0) == SQLITE_TEXT }),
+              ([6, 8, 10] as [Int32]).allSatisfy({ column in
+                  let type = sqlite3_column_type(statement, column)
+                  return type == SQLITE_NULL || type == SQLITE_TEXT
+              }),
+              {
+                  let type = sqlite3_column_type(statement, 9)
+                  return type == SQLITE_NULL || type == SQLITE_FLOAT || type == SQLITE_INTEGER
+              }()
+        else {
+            throw AssetStoreError(
+                operation: "decode capture row",
+                sqliteCode: SQLITE_CORRUPT,
+                detail: "UUID-bound row contains unsupported SQLite column types"
+            )
+        }
     }
 
     private func decodeRecordRemainder(
@@ -730,6 +1207,37 @@ public final class AssetStore: CaptureAssetStoring {
             summary: optionalText(statement, column: 10),
             relatedAssetIDs: relatedAssetIDs
         )
+    }
+
+    private func validateOpenedDatabaseAuthorization() throws {
+        _ = try Self.validateDatabaseAuthorization(
+            databaseURL: databaseURL,
+            authorization: authorization,
+            requireDatabaseFile: true
+        )
+        guard let expected = openedDatabaseIdentity,
+              try Self.regularFileIdentity(at: databaseURL) == expected
+        else {
+            throw Self.authorizationError("database file identity changed after open")
+        }
+    }
+
+    private static func regularFileIdentity(at url: URL) throws -> CaptureFileIdentity {
+        var information = stat()
+        guard lstat(url.path, &information) == 0 else {
+            throw authorizationError(
+                "database leaf lstat failed: \(String(cString: strerror(errno)))"
+            )
+        }
+        let identity = CaptureFileIdentity(
+            device: UInt64(information.st_dev),
+            inode: UInt64(information.st_ino),
+            kind: information.st_mode & S_IFMT == S_IFREG ? .regularFile : .other
+        )
+        guard identity.kind == .regularFile else {
+            throw authorizationError("database leaf is not a regular non-symlink file")
+        }
+        return identity
     }
 
     private static func validateDatabaseAuthorization(

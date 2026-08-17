@@ -1,7 +1,7 @@
 import Foundation
 import Darwin
 
-public enum CaptureFileKind: Equatable, Sendable {
+public enum CaptureFileKind: Equatable, Hashable, Sendable {
     case missing
     case regularFile
     case directory
@@ -9,7 +9,7 @@ public enum CaptureFileKind: Equatable, Sendable {
     case other
 }
 
-public struct CaptureFileIdentity: Equatable, Sendable {
+public struct CaptureFileIdentity: Equatable, Hashable, Sendable {
     public let device: UInt64
     public let inode: UInt64
     public let kind: CaptureFileKind

@@ -15,12 +15,15 @@ The implementation references below are the source of truth:
   stages and publishes the capture note and audio as one recovery-aware unit.
 - [`AssetStore.swift`](../Sources/ZenithCaptureCore/AssetStore.swift) defines the
   checked SQLite index and its legacy-schema migration.
+- [`CaptureDeletion.swift`](../Sources/ZenithCaptureCore/CaptureDeletion.swift)
+  defines the UUID-only, recovery-aware deletion core and its injected Trash
+  boundary.
 
 This document covers the privacy contract and the implemented consent and
 active-recording controls for
-[issue #17](https://github.com/ZenithResearch/ZenithOS/issues/17). Coordinated
-in-app deletion is still planned and is not represented here as if it already
-exists.
+[issue #17](https://github.com/ZenithResearch/ZenithOS/issues/17). A coordinated
+deletion core now exists, but ZenithOS does not yet expose it through an
+operator-facing menu, HUD, or dashboard action.
 
 ## What capture records
 
@@ -172,7 +175,47 @@ useful or audible content, so operators must still inspect both outputs.
 ### Current deletion behavior
 
 ZenithOS can open or reveal capture notes, but it does not yet provide an
-in-app deletion action. Until coordinated deletion is implemented:
+in-app deletion action. `ZenithCaptureCore` now has a coordinated deletion API
+whose only caller-supplied authority is a non-NULL capture UUID. It loads the
+matching SQLite graph, requires exactly one transcript plus the typed `you` and
+`remote` audio rows with symmetric relationships, rejects external references,
+and derives all file targets from the stored relative paths and configured
+storage layout. Caller-provided artifact bundles or URLs are not accepted.
+The production Trash adapter and raw database callback are internal to the
+core. An unknown or manually unindexed UUID is reported as not indexed, not as
+proof that its files were previously disposed.
+
+Before its first filesystem side effect, the core validates every target as
+missing or as a regular, non-symlink file directly under the pinned transcript
+or audio directory. A present file is rechecked immediately before the
+injected recycler runs. The production recycler uses macOS Trash, and the core
+accepts a move only when the original path is absent and the returned Trash
+destination contains the same device/inode identity observed during preflight.
+Missing originals count as already disposed, which lets a retry continue after
+a previous partial failure. Tests use temporary quarantine recyclers and never
+the operator's Trash.
+
+The database transaction remains open while files are checked and recycled.
+Rows are removed only after every expected original is absent, and the checked
+delete must match the exact locked snapshot. A failure reconciled to the exact
+retained snapshot leaves every capture row available for retry; after files
+have already reached Trash, that retry treats those originals as missing and
+can finish the row deletion. A reported commit error is reconciled against the
+exact locked rows: confirmed target-row absence with unchanged unrelated rows
+is success, the exact snapshot is retryable, and partial, changed, rollback-
+failed, or unknown state requires manual reconciliation. Rows with legacy NULL
+capture IDs are never eligible for this API, and unrelated rows are compared
+before commit rather than intentionally edited.
+
+Trash and SQLite do not form one atomic transaction. `FileManager.trashItem`
+is a pathname-based call: the identity checks detect a replacement returned at
+the Trash destination, but cannot atomically prevent a swap inside the system
+call. A process crash can also occur after one or more Trash moves but before
+the database commit. Recovery reporting therefore retains the database path,
+failed originals, and known Trash destinations rather than claiming that the
+cross-resource operation is atomic.
+
+Because no operator UI calls this core yet, the manual workflow remains:
 
 1. Stop the capture before handling its files.
 2. Resolve each `audio` frontmatter path relative to `~/claude-hub`. In Finder,
@@ -182,11 +225,12 @@ in-app deletion action. Until coordinated deletion is implemented:
 4. Remove or expire any copies created independently by backups, sync tools,
    exports, or downstream processing according to those systems' policies.
 
-Moving the Markdown and WAV files does **not** remove their rows or relationship
-metadata from `assets.db`. The current `AssetStore` has no deletion operation.
-Raw SQLite editing is not a supported operator workflow because it can leave
-broken relationships or delete unrelated captures. Complete in-app disposal,
-including index cleanup, remains required before issue #17 can close.
+Moving the Markdown and WAV files manually does **not** remove their rows or
+relationship metadata from `assets.db`. Raw SQLite editing is not a supported
+operator workflow because it can leave broken relationships or delete
+unrelated captures. The next implementation step is an explicit, confirmed
+operator action that invokes the coordinated core and reports its retry or
+reconciliation state; that UI remains required before issue #17 can close.
 
 ## Consent and active-capture indication
 

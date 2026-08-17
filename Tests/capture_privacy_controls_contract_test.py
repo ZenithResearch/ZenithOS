@@ -32,6 +32,9 @@ CAPTURE_PERSISTENCE = (
 ASSET_STORE = (
     ROOT / "Sources" / "ZenithCaptureCore" / "AssetStore.swift"
 ).read_text()
+CAPTURE_DELETION = (
+    ROOT / "Sources" / "ZenithCaptureCore" / "CaptureDeletion.swift"
+).read_text()
 
 
 def _body(source: str, start: str, end: str) -> str:
@@ -252,4 +255,20 @@ def test_privacy_documentation_matches_the_implemented_control_boundaries():
     assert "reports **Recording** only after" in PRIVACY_DOC
     assert "forced visible and cannot be hidden" in PRIVACY_DOC
     assert "does not replace the\noperator's legal or organizational duties" in PRIVACY_DOC
-    assert "Coordinated\nin-app deletion is still planned" in PRIVACY_DOC
+    assert "coordinated deletion API" in PRIVACY_DOC
+    assert "does not yet provide an\nin-app deletion action" in PRIVACY_DOC
+    assert "Trash and SQLite do not form one atomic transaction" in PRIVACY_DOC
+    assert "public func delete(captureID: CaptureID)" in CAPTURE_DELETION
+    assert "CaptureArtifactBundle" not in _body(
+        CAPTURE_DELETION,
+        "public final class CaptureDeletion",
+        "private func result",
+    )
+    assert "SystemTrashRecycler" in CAPTURE_DELETION
+    assert "public protocol CaptureItemRecycling" not in CAPTURE_DELETION
+    assert "public struct SystemTrashRecycler" not in CAPTURE_DELETION
+    assert "case notIndexed" in CAPTURE_DELETION
+    assert "completedStoredPaths" in ASSET_STORE
+    assert "migrateIfNeeded: false" in ASSET_STORE
+    assert "capture rows remain after checked deletion" in ASSET_STORE
+    assert "sqlite3_get_autocommit" in ASSET_STORE
