@@ -6,6 +6,7 @@ Format: [Keep a Changelog](https://keepachangelog.com/en/1.0.0/)
 ## [Unreleased]
 
 ### Added
+- Added one per-session consent confirmation, attempt-bound capture lifecycle, and a non-hideable active-capture HUD for FaceTime/audio recording — reports Recording only after both sources start, rejects stale callbacks, serializes save/discard/termination, retains the stream recorder across genuine or unknown stop failures, releases it once when ScreenCaptureKit positively confirms a stopped/not-started stream, and preserves a visible quit-blocking recovery bundle when cleanup or persistence cannot finish.
 - Documented FaceTime/audio capture storage, indefinite retention, third-party consent duties, current deletion limits, and the private-by-default Hub handoff boundary — gives operators an evidence-based privacy contract while coordinated consent and disposal controls are implemented.
 - Added a live Hub runtime config operator panel — lets ZenithOS inspect manifest-backed env/secret status, check model-profile connectivity, validate STT configuration, save safe non-secret model overrides, and expose ElevenLabs token rotation only when Hub advertises a safe one-shot provider-secret write target.
 - Added configurable Hub artifact mounts and Hub-served artifact fallback previews for typed case slot files — lets operators preview Hub runtime artifacts from mounted data directories first, then authenticated Hub content endpoints when no mount resolves.

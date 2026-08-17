@@ -7,8 +7,15 @@ import AppKit
 protocol ZenithFeature: AnyObject {
     var name: String { get }
     var menuItems: [NSMenuItem] { get }
+    var needsTerminationPreparation: Bool { get }
     func setup()      // called once at launch
+    func prepareForTermination() async -> Bool
     func teardown()   // called on quit
+}
+
+extension ZenithFeature {
+    var needsTerminationPreparation: Bool { false }
+    func prepareForTermination() async -> Bool { true }
 }
 
 // MARK: - AppDelegate
@@ -18,6 +25,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var statusItem: NSStatusItem!
     private var menu: NSMenu!
+    private var terminationPreparationInFlight = false
 
     // ── Registered features ────────────────────────────────────────────────
     // Add future features (dispatcher status, vault search, etc.) here.
@@ -34,6 +42,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         features.forEach { $0.teardown() }
+    }
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        let pendingFeatures = features.filter(\.needsTerminationPreparation)
+        guard !pendingFeatures.isEmpty else { return .terminateNow }
+        guard !terminationPreparationInFlight else { return .terminateLater }
+
+        terminationPreparationInFlight = true
+        Task { @MainActor [weak self, weak sender] in
+            guard let self, let sender else { return }
+            var canTerminate = true
+            for feature in pendingFeatures {
+                if !(await feature.prepareForTermination()) {
+                    canTerminate = false
+                }
+            }
+            self.terminationPreparationInFlight = false
+            sender.reply(toApplicationShouldTerminate: canTerminate)
+        }
+        return .terminateLater
     }
 
     // MARK: Menu bar

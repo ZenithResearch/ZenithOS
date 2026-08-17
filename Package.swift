@@ -7,9 +7,14 @@ let package = Package(
         .macOS(.v13)   // ScreenCaptureKit per-process audio filtering requires macOS 13+
     ],
     targets: [
+        .target(
+            name: "ZenithCaptureLifecycle",
+            path: "Sources/ZenithCaptureLifecycle"
+        ),
         // Menu bar daemon — no dock icon
         .executableTarget(
             name: "ZenithOS",
+            dependencies: ["ZenithCaptureLifecycle"],
             path: "Sources/ZenithOS",
             swiftSettings: [
                 .unsafeFlags(["-framework", "ScreenCaptureKit"], .when(platforms: [.macOS]))
@@ -33,6 +38,11 @@ let package = Package(
             name: "ZenithOSUITests",
             dependencies: ["ZenithOSUI"],
             path: "Tests/ZenithOSUITests"
+        ),
+        .testTarget(
+            name: "ZenithCaptureLifecycleTests",
+            dependencies: ["ZenithCaptureLifecycle"],
+            path: "Tests/ZenithCaptureLifecycleTests"
         ),
     ]
 )

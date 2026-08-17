@@ -15,15 +15,16 @@ The implementation references below are the source of truth:
 - [`AssetStore.swift`](../Sources/ZenithOS/Shared/AssetStore.swift) defines the
   local asset index.
 
-This is the privacy-contract documentation portion of
-[issue #17](https://github.com/ZenithResearch/ZenithOS/issues/17). Planned
-consent and deletion controls are not represented here as if they already
-exist.
+This document covers the privacy contract and the implemented consent and
+active-recording controls for
+[issue #17](https://github.com/ZenithResearch/ZenithOS/issues/17). Coordinated
+in-app deletion is still planned and is not represented here as if it already
+exists.
 
 ## What capture records
 
-Selecting Start immediately changes the manager to its `recording` state, then
-asynchronously attempts to open two audio sources:
+After the per-session confirmation is accepted, the manager enters its
+`starting` state and asynchronously attempts to open two audio sources:
 
 1. **Microphone input (`you`)** — the current macOS default input is recorded
    through `AVAudioEngine`.
@@ -37,11 +38,15 @@ Recording permission because `ScreenCaptureKit` is the system-audio boundary,
 but the current implementation registers only an audio stream output and does
 not save a screen-video file.
 
-Recorders that initialize successfully are configured for mono 16 kHz WAV
-files. Either source can fail to start, so a requested session may produce one,
-two, or no useful recordings. On stop, ZenithOS writes an `unprocessed`
-Markdown note for the recorder results it has, with participant labels, audio
-paths relative to `~/claude-hub`, durations, and links to the WAV files.
+Both recorders must initialize and start before the manager enters its
+`recording` state. They are configured for mono 16 kHz WAV files. If either
+source cannot start, the system stream reports an unexpected stop, or a
+microphone reconfiguration cannot restart, ZenithOS fails closed: it stops both
+sources, closes and attempts to remove files owned by that attempt, and writes
+no capture note or index row. Cleanup failures remain visible and block further
+recording and normal termination. After a successful session is stopped,
+ZenithOS writes an `unprocessed` Markdown note with participant labels, audio
+paths relative to `~/claude-hub`, durations, and links to both WAV files.
 
 The capture manager currently passes an empty segment list to the transcript
 writer. It does not transcribe speech during the capture. A
@@ -83,12 +88,15 @@ automatic age limit, quota cleanup, or scheduled deletion.
 
 ### Filename collision and failed-start warning
 
-Capture filenames have only minute-level resolution (`yyyy-MM-dd-HHmm`). A
-second capture started in the same minute reuses the first capture's Markdown
-and WAV paths and can truncate or overwrite content. The SQLite schema makes
-`path` unique and inserts with `INSERT OR IGNORE`, so a reused path can retain
-metadata from the earlier file and leave asset relationships stale or
-misleading even when file content changed.
+Capture filenames have only minute-level resolution (`yyyy-MM-dd-HHmm`). The
+capture manager now refuses to open a WAV destination that already exists and
+its failure cleanup tracks only files created by the current attempt. This
+prevents a same-minute retry from claiming an existing WAV as disposable
+partial output. It does not provide a unique capture identity for the Markdown
+note or SQLite rows. The SQLite schema still makes `path` unique and inserts
+with `INSERT OR IGNORE`, so reused or manually inconsistent paths can retain
+metadata from an earlier file and leave asset relationships stale or
+misleading.
 
 Until captures have unique identities, do not start or retry a capture in the
 same calendar minute as the preceding attempt. Wait for the minute to change
@@ -97,10 +105,13 @@ collision may have occurred, treat both the files and index records as
 unreliable and keep them out of downstream processing until manually reviewed.
 
 The destination WAV files are created before the microphone engine and system
-stream are confirmed live. A failed startup can therefore leave an empty WAV;
-depending on which stage failed, that file can be indexed with a zero duration
-or remain outside the index. A success-looking filename, database row, menu
-state, or HUD timer is not proof that audio was captured.
+stream are confirmed live. A failed startup therefore attempts to close and
+remove one or both partial WAVs before returning to Idle. If the filesystem
+refuses removal, ZenithOS identifies the remaining filename, disables another
+recording, and blocks normal termination rather than treating cleanup as
+successful. The Recording state proves that both sources started; it does not
+prove that either WAV contains useful or audible content, so operators must
+still inspect both outputs.
 
 ### Current deletion behavior
 
@@ -127,7 +138,15 @@ remains required before issue #17 can close.
 macOS permission grants authorize ZenithOS to use a device or system service;
 they do not establish consent from people whose voices may be recorded.
 
-Before every recording, the operator must:
+Before every recording, ZenithOS shows one shared confirmation whether the
+operator starts from the menu or the HUD. **Cancel is the default action.** The
+confirmation discloses that ZenithOS records the microphone and full-display
+system output, warns that system audio can include applications other than
+FaceTime, and requires the operator to attest that every participant has
+consented before choosing **Start Recording**.
+
+The confirmation records no consent receipt and does not replace the
+operator's legal or organizational duties. The operator must still:
 
 - tell every participant that the microphone and full-display system output
   will be recorded;
@@ -137,15 +156,58 @@ Before every recording, the operator must:
 - repeat the disclosure when a new participant joins or the purpose of the
   recording changes.
 
-The current UI provides a menu-bar status string and a floating HUD with a
-recording timer. These indicate that a capture session was requested, not that
-the microphone and system-output sources both started or remain live: the
-manager enters `recording` before asynchronous source startup completes.
-Starting from the menu shows the HUD, but the HUD can be hidden, and neither
-start path asks the operator to attest to participant consent. Treat those as
-known limitations, not as a production-grade consent or recording-health
-control. Production or customer use should wait for the planned per-session
-confirmation, source-health reporting, and non-hideable active indication.
+After confirmation, ZenithOS enters **Starting** while it opens both required
+sources. It reports **Recording** only after the microphone and system-output
+stream have both started. A startup failure, an unexpected system-stream stop,
+or a failed microphone reconfiguration stops both sources, closes and attempts
+to remove the two partial WAV files, and creates no transcript note or index
+row for that failed session. If the filesystem refuses to remove a partial
+file, ZenithOS reports its filename, disables another recording, and blocks
+normal termination rather than treating cleanup as successful.
+
+The floating HUD is forced visible and cannot be hidden while capture is
+starting, recording, or stopping. Its timer starts only in the Recording state.
+Each start also receives an in-memory attempt UUID. Microphone observers,
+system-stream callbacks, recorders, and owned partial paths are bound to that
+attempt, so a delayed callback from an older stream cannot stop, append to, or
+delete a newer attempt. This UUID is a runtime generation guard; it is not yet
+the persistent unique capture identity required to replace minute-based
+filenames.
+
+One awaitable lifecycle task owns an attempt from startup through its terminal
+save or discard operation. The manager does not return to Idle or allow another
+attempt until that owner finishes. A Stop request fixes the terminal intent to
+save; a later stream callback or quit request cannot replace that decision with
+discard.
+
+If `SCStream.stopCapture()` throws, ZenithOS does not detach or finalize the
+system recorder and does not settle the attempt as complete. The attempt enters
+**Incomplete Active**: the stream, callback bridge, recorder, and paths remain
+bound to the same UUID; the HUD stays visible and cannot be hidden; and new
+capture and normal quit are blocked. The HUD and menu expose **Retry Capture
+Shutdown**. Quitting also performs one automatic retry and cancels termination
+if that retry fails. ZenithOS detaches and finalizes the system recorder only
+after a successful framework stop or positive framework knowledge that the
+attempt-bound stream is stopped: its delegate reported `didStop`, its start
+failed, or ScreenCaptureKit returned its exact already-stopped/not-started stop
+state error. Other and unknown stop errors remain retryable. Each confirmed
+stop releases the bound recorder at most once and continues the original save
+or discard intent.
+
+When the application is asked to quit, it lets an operator-requested stop
+finish saving; a session that is merely starting or recording is stopped and
+its partial WAV files are discarded before termination. If those files cannot
+be removed, termination is cancelled and ZenithOS displays the failing
+filenames so the failure is not silent.
+
+If both sources stop but `TranscriptWriter` cannot finish the Markdown/index
+write, ZenithOS retains the WAV files and any transcript or asset-index path
+involved, enters **Incomplete**, disables another recording, and blocks normal
+termination. **Reveal Incomplete Capture** opens the surviving recovery files
+in Finder. Because the current writer can update SQLite before its final
+Markdown write, operators must treat the listed WAVs and `assets.db` as one
+incomplete bundle; ZenithOS does not silently delete or claim to roll back that
+bundle.
 
 ## Private-by-default handoff boundary
 
@@ -199,25 +261,41 @@ capture directories and silently promote new files.
 Use only a non-sensitive test call with informed participants. Record the
 ZenithOS commit, macOS version, and result of each check.
 
-- [ ] Before starting, verify that all participants consent to microphone and
-      full-display system-output recording.
-- [ ] Start from the menu and from the HUD in separate runs. Confirm the menu
-      status and HUD show that the session was requested. Do not record this as
-      proof that either source is live. Record the known ability to hide the
-      HUD as a failure that the consent/indicator change must resolve.
+- [ ] Start from the menu and from the HUD in separate runs. Confirm each path
+      shows the same consent dialog, Cancel is selected by default, and
+      cancelling creates no WAV, Markdown, or SQLite artifact.
+- [ ] With every participant's consent, accept the dialog. Confirm Starting is
+      shown until both microphone and system-output capture are live, then the
+      UI changes to Recording and the timer begins.
+- [ ] During Starting, Recording, and Stopping, confirm the HUD remains visible,
+      the HUD menu action cannot hide it, and the HUD can be moved without being
+      dismissed.
+- [ ] Deny microphone permission, then separately deny Screen Recording
+      permission. Confirm each start fails closed, both partial WAV paths are
+      removed, and no Markdown note or SQLite index row is created.
 - [ ] Play audio from a non-FaceTime application on the captured display and
       confirm the system-output WAV can include it. This verifies the disclosure
       is not falsely scoped to FaceTime.
 - [ ] Speak a known phrase into the microphone and play a distinct system-audio
-      sample. After stopping, inspect each resulting WAV independently and
-      verify its duration and audible content rather than relying on UI state.
-- [ ] Stop capture and account for the Markdown note, up to two expected WAV
-      candidates, and their SQLite index rows under the paths above. Record
-      empty or zero-duration WAVs and indexed-versus-unindexed differences;
-      failed source startup can leave either form behind.
+      sample. After stopping, inspect each WAV independently and verify its
+      duration and audible content rather than relying on UI state alone.
+- [ ] For the successful run, account for the Markdown note, both expected WAV
+      files, and their SQLite index rows under the paths above.
 - [ ] Verify every path in the note's `audio` frontmatter is relative to
       `~/claude-hub` and resolves to the intended WAV without escaping that
       root.
+- [ ] Quit once while Starting or Recording and confirm the unfinished WAV
+      files are discarded before exit. Quit once after selecting Stop and
+      confirm the in-progress save finishes before exit.
+- [ ] Inject a system-stream stop failure. Confirm the state becomes Incomplete
+      Active, the HUD cannot be hidden, the stream and system recorder remain
+      owned, no new capture can start, and normal quit retries once then remains
+      blocked if the retry fails. Allow the next retry to succeed and confirm
+      only then does the original save or discard finish.
+- [ ] In a non-sensitive test root, force the final transcript write to fail.
+      Confirm ZenithOS enters Incomplete, lists and reveals the recovery bundle,
+      prevents a new recording, and cancels normal quit rather than reporting
+      the save as successful.
 - [ ] Complete a test with networking disabled and verify the local capture can
       still be saved. Then compare the configured Hub's cases/artifacts before
       and after the run; no capture artifact should appear from ZenithOS capture
