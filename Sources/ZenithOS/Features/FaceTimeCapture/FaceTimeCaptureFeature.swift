@@ -12,24 +12,27 @@ final class FaceTimeCaptureFeature: ZenithFeature {
     private var startItem:  NSMenuItem!
     private var stopItem:   NSMenuItem!
     private var openItem:   NSMenuItem!
+    private var deleteItem: NSMenuItem!
     private var hudItem:    NSMenuItem!
     private var statusItem: NSMenuItem!
     private var cancellables = Set<AnyCancellable>()
 
     var menuItems: [NSMenuItem] {
-        [startItem, stopItem, openItem, hudItem, statusItem]
+        [startItem, stopItem, openItem, deleteItem, hudItem, statusItem]
     }
 
     func setup() {
         startItem  = NSMenuItem(title: "▶  Start Recording",   action: #selector(start),    keyEquivalent: "r")
         stopItem   = NSMenuItem(title: "■  Stop Recording",    action: #selector(stop),     keyEquivalent: ".")
         openItem   = NSMenuItem(title: "Open Last Transcript", action: #selector(openLast), keyEquivalent: "")
+        deleteItem = NSMenuItem(title: "Move Last Capture to Trash…", action: #selector(deleteLast), keyEquivalent: "")
         hudItem    = NSMenuItem(title: "Show HUD",             action: #selector(toggleHUD),keyEquivalent: "h")
         statusItem = NSMenuItem(title: "Idle",                 action: nil,                 keyEquivalent: "")
 
-        [startItem, stopItem, openItem, hudItem, statusItem].forEach { $0?.target = self }
+        [startItem, stopItem, openItem, deleteItem, hudItem, statusItem].forEach { $0?.target = self }
         stopItem.isEnabled   = false
         openItem.isEnabled   = false
+        deleteItem.isEnabled = false
         statusItem.isEnabled = false
 
         hud.onToggle = { [weak self] in
@@ -68,6 +71,16 @@ final class FaceTimeCaptureFeature: ZenithFeature {
             .sink { [weak self] _ in self?.syncOpenItem() }
             .store(in: &cancellables)
 
+        manager.$lastCaptureBundle
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncMenuState() }
+            .store(in: &cancellables)
+
+        manager.$deletionState
+            .receive(on: DispatchQueue.main)
+            .sink { [weak self] _ in self?.syncMenuState() }
+            .store(in: &cancellables)
+
         manager.$incompleteCaptureURLs
             .receive(on: DispatchQueue.main)
             .sink { [weak self] _ in self?.syncOpenItem() }
@@ -86,24 +99,29 @@ final class FaceTimeCaptureFeature: ZenithFeature {
     func prepareForTermination() async -> Bool {
         guard manager.needsTerminationPreparation else { return true }
 
-        hud.show()
+        let captureNeedsHUD = manager.state != .idle
+        if captureNeedsHUD { hud.show() }
         let canTerminate = await manager.prepareForTermination()
         hud.setState(manager.state, message: manager.statusMessage)
 
         if !canTerminate {
-            hud.show()
+            if captureNeedsHUD { hud.show() }
             let alert = NSAlert()
             alert.alertStyle = .critical
             alert.messageText = "ZenithOS could not safely finish quitting"
             alert.informativeText = manager.statusMessage
             alert.addButton(withTitle: "Return to ZenithOS")
-            if manager.state == .incompleteActive {
+            if manager.deletionRequiresRecovery {
+                alert.addButton(withTitle: "Retry Move to Trash")
+            } else if manager.state == .incompleteActive {
                 alert.addButton(withTitle: "Retry Capture Shutdown")
             } else if !manager.incompleteCaptureURLs.isEmpty {
                 alert.addButton(withTitle: "Reveal Recovery Files")
             }
             if alert.runModal() == .alertSecondButtonReturn {
-                if manager.state == .incompleteActive {
+                if manager.deletionRequiresRecovery {
+                    requestLastCaptureDeletion()
+                } else if manager.state == .incompleteActive {
                     manager.retryIncompleteStop()
                 } else {
                     revealIncompleteCapture()
@@ -117,6 +135,7 @@ final class FaceTimeCaptureFeature: ZenithFeature {
 
     @objc private func start()     { requestCaptureStart() }
     @objc private func stop()      { manager.stopCapture() }
+    @objc private func deleteLast() { requestLastCaptureDeletion() }
     @objc private func openLast()  {
         if manager.state == .incompleteActive {
             manager.retryIncompleteStop()
@@ -159,6 +178,29 @@ final class FaceTimeCaptureFeature: ZenithFeature {
         hud.show()
     }
 
+    /// Every deletion trigger routes through this confirmation. Cancel is the
+    /// first/default action, and the manager rechecks the authoritative state
+    /// after the modal alert's nested event loop returns.
+    private func requestLastCaptureDeletion() {
+        guard manager.canDeleteLastCapture else { return }
+
+        let alert = NSAlert()
+        alert.alertStyle = .warning
+        alert.messageText = "Move last capture to Trash?"
+        alert.informativeText = """
+            ZenithOS will use the saved capture identity to move its transcript and audio \
+            to the macOS Trash and remove its asset-index records. Moved files remain \
+            recoverable until Trash is emptied.
+            """
+        alert.addButton(withTitle: "Cancel")
+        alert.addButton(withTitle: "Move to Trash")
+
+        guard alert.runModal() == .alertSecondButtonReturn,
+              manager.canDeleteLastCapture
+        else { return }
+        manager.deleteLastCapture()
+    }
+
     // MARK: - State sync
 
     private func syncMenuState() {
@@ -198,10 +240,14 @@ final class FaceTimeCaptureFeature: ZenithFeature {
             hud.setStartEnabled(false)
         }
         syncOpenItem()
+        syncDeletionItem()
     }
 
     private func syncOpenItem() {
-        if manager.state == .incompleteActive {
+        if manager.deletionIsRunning || manager.deletionRequiresRecovery {
+            openItem.title = "Open Last Transcript"
+            openItem.isEnabled = false
+        } else if manager.state == .incompleteActive {
             openItem.title = "Retry Capture Shutdown"
             openItem.isEnabled = true
         } else if !manager.incompleteCaptureURLs.isEmpty {
@@ -211,6 +257,11 @@ final class FaceTimeCaptureFeature: ZenithFeature {
             openItem.title = "Open Last Transcript"
             openItem.isEnabled = manager.lastTranscriptURL != nil
         }
+    }
+
+    private func syncDeletionItem() {
+        deleteItem.title = "Move Last Capture to Trash…"
+        deleteItem.isEnabled = manager.canDeleteLastCapture
     }
 
     private func revealIncompleteCapture() {

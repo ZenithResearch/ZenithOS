@@ -19,11 +19,9 @@ The implementation references below are the source of truth:
   defines the UUID-only, recovery-aware deletion core and its injected Trash
   boundary.
 
-This document covers the privacy contract and the implemented consent and
-active-recording controls for
-[issue #17](https://github.com/ZenithResearch/ZenithOS/issues/17). A coordinated
-deletion core now exists, but ZenithOS does not yet expose it through an
-operator-facing menu, HUD, or dashboard action.
+This document covers the privacy contract and the implemented consent,
+active-recording, and confirmed deletion controls for
+[issue #17](https://github.com/ZenithResearch/ZenithOS/issues/17).
 
 ## What capture records
 
@@ -174,9 +172,10 @@ useful or audible content, so operators must still inspect both outputs.
 
 ### Current deletion behavior
 
-ZenithOS can open or reveal capture notes, but it does not yet provide an
-in-app deletion action. `ZenithCaptureCore` now has a coordinated deletion API
-whose only caller-supplied authority is a non-NULL capture UUID. It loads the
+ZenithOS exposes **Move Last Capture to Trash…** for the last completed capture
+known to the current daemon process. The shared confirmation makes **Cancel**
+the default action. After confirmation, the manager supplies only that bundle's
+non-NULL capture UUID to the coordinated deletion API. The core loads the
 matching SQLite graph, requires exactly one transcript plus the typed `you` and
 `remote` audio rows with symmetric relationships, rejects external references,
 and derives all file targets from the stored relative paths and configured
@@ -215,22 +214,21 @@ the database commit. Recovery reporting therefore retains the database path,
 failed originals, and known Trash destinations rather than claiming that the
 cross-resource operation is atomic.
 
-Because no operator UI calls this core yet, the manual workflow remains:
+Deletion runs on a non-main actor. While it runs, another capture, a second
+deletion, and normal termination are blocked; quitting awaits the same deletion
+task. The manager clears its last bundle and transcript URL only after the core
+returns a matching result that accounts for all three indexed rows and all
+three moved-or-already-missing files. Not-indexed, retryable, reconciliation,
+unexpected-result, and stale-attempt outcomes retain the capture identity for
+an explicitly confirmed retry and continue blocking capture and normal quit.
+Status copy never includes raw core messages or paths and warns that some files
+may already be in Trash after a partial failure. The capture HUD is not forced
+visible merely because deletion is running; a blocked quit uses a modal alert.
 
-1. Stop the capture before handling its files.
-2. Resolve each `audio` frontmatter path relative to `~/claude-hub`. In Finder,
-   move the capture note and every resolved WAV file to Trash.
-3. Confirm the exact files are in Trash before emptying it. Files remain
-   recoverable until Trash is emptied.
-4. Remove or expire any copies created independently by backups, sync tools,
-   exports, or downstream processing according to those systems' policies.
-
-Moving the Markdown and WAV files manually does **not** remove their rows or
-relationship metadata from `assets.db`. Raw SQLite editing is not a supported
-operator workflow because it can leave broken relationships or delete
-unrelated captures. The next implementation step is an explicit, confirmed
-operator action that invokes the coordinated core and reports its retry or
-reconciliation state; that UI remains required before issue #17 can close.
+This action does not remove copies created independently by backups, sync
+tools, exports, or downstream processing. Files moved by the core remain
+recoverable until Trash is emptied. Manually moving files still does not remove
+their index rows, and raw SQLite editing remains unsupported.
 
 ## Consent and active-capture indication
 
@@ -401,12 +399,14 @@ ZenithOS commit, macOS version, and result of each check.
       code without an explicit handoff action. Separately disable or audit
       backup agents, sync tools, and filesystem watchers because the networking
       check does not cover their later access to the files.
-- [ ] Move the test note and all referenced WAV files to Trash, reload the
-      transcript view, and verify the file content is no longer available from
-      ZenithOS. Empty Trash only after checking the targets.
-- [ ] Verify that the corresponding SQLite rows remain. Record this as the
-      known index-deletion gap; privacy QA is not fully passing until the
-      coordinated deletion control removes those rows safely.
+- [ ] Choose **Move Last Capture to Trash…** and confirm Cancel is initially
+      selected. Cancel once and verify nothing changes; then confirm deletion.
+      Verify all three files reach Trash, all three UUID rows are removed, and
+      the last transcript action is cleared. Empty Trash only after checking the
+      targets.
+- [ ] Inject not-indexed and partial-recycle failures. Verify the last capture
+      identity remains retryable, status exposes no raw paths or core messages,
+      capture and normal quit remain blocked, and a confirmed retry can finish.
 - [ ] If `/extract` or another post-processor is tested, first inspect the
       actual external implementation. Invoke it explicitly, identify every
       destination it writes or contacts, and verify that it publishes no

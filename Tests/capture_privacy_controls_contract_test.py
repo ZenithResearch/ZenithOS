@@ -5,6 +5,7 @@ ROOT = Path(__file__).resolve().parents[1]
 CAPTURE_DIR = ROOT / "Sources" / "ZenithOS" / "Features" / "FaceTimeCapture"
 MANAGER = (CAPTURE_DIR / "FaceTimeCaptureManager.swift").read_text()
 SC_ERROR_CLASSIFIER = (CAPTURE_DIR / "CaptureSCStreamStopErrorClassifier.swift").read_text()
+DELETION_RUNNER = (CAPTURE_DIR / "CaptureDeletionRunner.swift").read_text()
 FEATURE = (CAPTURE_DIR / "FaceTimeCaptureFeature.swift").read_text()
 HUD = (CAPTURE_DIR / "HUDWindow.swift").read_text()
 APP_DELEGATE = (ROOT / "Sources" / "ZenithOS" / "AppDelegate.swift").read_text()
@@ -13,6 +14,12 @@ LIFECYCLE = (
 ).read_text()
 SHUTDOWN = (
     ROOT / "Sources" / "ZenithCaptureLifecycle" / "CaptureStreamShutdownCoordinator.swift"
+).read_text()
+DELETION_LIFECYCLE = (
+    ROOT
+    / "Sources"
+    / "ZenithCaptureLifecycle"
+    / "CaptureDeletionLifecycleMachine.swift"
 ).read_text()
 LIFECYCLE_TESTS = (
     ROOT
@@ -248,6 +255,79 @@ def test_screen_capture_adapter_only_releases_for_positive_stopped_knowledge():
     assert "try await stream.startCapture()" in startup
     assert "attempt.systemStreamKnownStopped = true" in startup
     assert "await attempt.streamShutdown?.confirmStopped()" in startup
+
+
+def test_deletion_ui_is_confirmed_uuid_only_and_fail_closed():
+    assert 'title: "Move Last Capture to Trash…"' in FEATURE
+    assert "@objc private func deleteLast() { requestLastCaptureDeletion() }" in FEATURE
+
+    confirmation = _body(
+        FEATURE,
+        "private func requestLastCaptureDeletion()",
+        "// MARK: - State sync",
+    )
+    cancel = 'alert.addButton(withTitle: "Cancel")'
+    delete = 'alert.addButton(withTitle: "Move to Trash")'
+    assert confirmation.index(cancel) < confirmation.index(delete)
+    assert "alert.runModal() == .alertSecondButtonReturn" in confirmation
+    assert confirmation.count("manager.canDeleteLastCapture") >= 2
+    assert "manager.deleteLastCapture()" in confirmation
+
+    deletion = _body(
+        MANAGER,
+        "func deleteLastCapture()",
+        "/// Await the one lifecycle task",
+    )
+    assert "let captureID = lastCaptureBundle?.captureID" in deletion
+    assert "runner.delete(captureID: attempt.identifier)" in deletion
+    assert "artifactURLs" not in deletion
+    assert "transcriptURL" not in deletion
+    assert "databaseURL" not in deletion
+    assert "func deleteLastCapture()" in MANAGER
+
+    assert "protocol CaptureDeletionRunning: Sendable" in DELETION_RUNNER
+    assert "func delete(captureID: CaptureID)" in DELETION_RUNNER
+    assert "actor SystemCaptureDeletionRunner" in DELETION_RUNNER
+    assert "CaptureDeletion(layout: layout)" in DELETION_RUNNER
+    assert "result.captureID == captureID" in DELETION_RUNNER
+    assert "result.removedRowCount == 3" in DELETION_RUNNER
+    assert "result.movedItems.count + result.alreadyMissingURLs.count == 3" in DELETION_RUNNER
+    assert "error.kind" in DELETION_RUNNER
+    assert "error.message" not in DELETION_RUNNER
+    assert "error.failedPaths" not in DELETION_RUNNER
+    assert "error.recoveryPaths" not in DELETION_RUNNER
+    assert "CaptureArtifactBundle" not in DELETION_RUNNER
+
+    finish = _body(MANAGER, "private func finishDeletion", "// MARK: - One-task lifecycle")
+    assert finish.index("deletionLifecycle.owns(attempt)") < finish.index("deletionTask = nil")
+    assert "lastCaptureBundle?.captureID == attempt.identifier" in finish
+    assert "lastCaptureBundle = nil" in finish
+    assert "lastTranscriptURL = nil" in finish
+    failure = finish.split("case let .failure(kind):", 1)[1]
+    assert "lastCaptureBundle = nil" not in failure
+    assert "lastTranscriptURL = nil" not in failure
+    assert "settleFailure(kind, for: attempt)" in failure
+
+    assert "case recoveryBlocked" in DELETION_LIFECYCLE
+    assert "blocksCaptureStart" in DELETION_LIFECYCLE
+    assert "blocksNormalTermination" in DELETION_LIFECYCLE
+    assert "deletionTask == nil" in MANAGER
+    assert "await task.value" in _body(
+        MANAGER,
+        "func prepareForTermination() async -> Bool",
+        "// MARK: - Deletion lifecycle",
+    )
+    assert "let captureNeedsHUD = manager.state != .idle" in FEATURE
+    assert "if captureNeedsHUD { hud.show() }" in FEATURE
+
+
+def test_deletion_failure_status_cannot_expose_core_paths_or_messages():
+    status = _body(MANAGER, "private func deletionRecoveryStatus", "private func incompleteStatus")
+    assert "localizedDescription" not in status
+    assert "failedPaths" not in status
+    assert "recoveryPaths" not in status
+    assert "some files may already be in Trash" in status
+    assert "no deletion was confirmed" in status
 
 
 def test_privacy_documentation_matches_the_implemented_control_boundaries():

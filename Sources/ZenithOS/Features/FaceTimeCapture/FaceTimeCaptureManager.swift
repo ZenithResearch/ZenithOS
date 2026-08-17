@@ -303,6 +303,7 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
     }
 
     @Published private(set) var state: State = .idle
+    @Published private(set) var deletionState: CaptureDeletionLifecycleState<CaptureID> = .idle
     @Published private(set) var lastTranscriptURL: URL?
     @Published private(set) var lastCaptureBundle: CaptureArtifactBundle?
     @Published private(set) var incompleteCaptureURLs: [URL] = []
@@ -311,17 +312,57 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
     var remoteLabel: String = "Remote"
 
     private var lifecycle = CaptureLifecycleMachine()
+    private var deletionLifecycle = CaptureDeletionLifecycleMachine<CaptureID>()
     private var currentAttempt: CaptureAttempt?
     private var lifecycleTask: Task<Void, Never>?
-    private let storageLayout = CaptureStorageLayout.standard
+    private var deletionTask: Task<Bool, Never>?
+    private let storageLayout: CaptureStorageLayout
+    private let deletionRunner: any CaptureDeletionRunning
     private lazy var capturePersistence = CapturePersistence(layout: storageLayout)
 
+    override convenience init() {
+        self.init(storageLayout: .standard, deletionRunner: nil)
+    }
+
+    init(
+        storageLayout: CaptureStorageLayout,
+        deletionRunner: (any CaptureDeletionRunning)?
+    ) {
+        self.storageLayout = storageLayout
+        self.deletionRunner = deletionRunner
+            ?? SystemCaptureDeletionRunner(layout: storageLayout)
+        super.init()
+    }
+
     var needsTerminationPreparation: Bool {
-        lifecycleTask != nil || state.blocksNormalTermination
+        lifecycleTask != nil
+            || state.blocksNormalTermination
+            || deletionTask != nil
+            || deletionState.blocksNormalTermination
     }
 
     var canStartCapture: Bool {
-        state == .idle && lifecycleTask == nil
+        state == .idle
+            && lifecycleTask == nil
+            && deletionTask == nil
+            && !deletionState.blocksCaptureStart
+    }
+
+    var canDeleteLastCapture: Bool {
+        guard state == .idle,
+              lifecycleTask == nil,
+              deletionTask == nil,
+              let captureID = lastCaptureBundle?.captureID
+        else { return false }
+        return deletionLifecycle.canBegin(identifier: captureID)
+    }
+
+    var deletionIsRunning: Bool { deletionState.isRunning }
+    var deletionRequiresRecovery: Bool { deletionState.requiresRecovery }
+
+    private var deletionRecoveryKind: CaptureDeletionRecoveryKind? {
+        guard case let .recoveryBlocked(_, kind) = deletionState else { return nil }
+        return kind
     }
 
     // MARK: - Public API
@@ -384,10 +425,45 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
         requestStopRetry(for: attempt)
     }
 
+    /// The manager snapshots only the last completed capture's UUID. Paths and
+    /// bundle contents are never caller authority for the deletion core.
+    func deleteLastCapture() {
+        guard state == .idle,
+              lifecycleTask == nil,
+              deletionTask == nil,
+              let captureID = lastCaptureBundle?.captureID,
+              let attempt = deletionLifecycle.begin(identifier: captureID)
+        else { return }
+
+        publishDeletionState()
+        statusMessage = "Moving last capture to Trash…"
+        let runner = deletionRunner
+        deletionTask = Task { @MainActor [weak self] in
+            let outcome = await runner.delete(captureID: attempt.identifier)
+            guard let self else { return false }
+            return self.finishDeletion(outcome, attempt: attempt)
+        }
+    }
+
     /// Await the one lifecycle task that owns startup, stop/save, source-failure
     /// cleanup, or termination cleanup. A stopping save keeps its first intent;
     /// starting/recording sessions are discarded before termination.
     func prepareForTermination() async -> Bool {
+        if let task = deletionTask {
+            statusMessage = "Finishing capture deletion before quitting…"
+            guard await task.value else {
+                statusMessage = deletionRecoveryStatus(
+                    prefix: "Quit blocked",
+                    kind: deletionRecoveryKind ?? .retryable
+                )
+                return false
+            }
+        }
+        if let kind = deletionRecoveryKind {
+            statusMessage = deletionRecoveryStatus(prefix: "Quit blocked", kind: kind)
+            return false
+        }
+
         if state == .incomplete {
             statusMessage = incompleteStatus(prefix: "Quit blocked")
             return false
@@ -432,6 +508,43 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
             return false
         }
         return state == .idle
+    }
+
+    // MARK: - Deletion lifecycle
+
+    private func finishDeletion(
+        _ outcome: CaptureDeletionRunnerOutcome,
+        attempt: CaptureDeletionAttempt<CaptureID>
+    ) -> Bool {
+        guard deletionLifecycle.owns(attempt) else { return false }
+        deletionTask = nil
+
+        switch outcome {
+        case let .complete(captureID):
+            guard captureID == attempt.identifier,
+                  lastCaptureBundle?.captureID == attempt.identifier
+            else {
+                _ = deletionLifecycle.settleFailure(.invalidResult, for: attempt)
+                publishDeletionState()
+                statusMessage = deletionRecoveryStatus(
+                    prefix: "Deletion blocked",
+                    kind: .invalidResult
+                )
+                return false
+            }
+            guard deletionLifecycle.settleComplete(attempt) else { return false }
+            lastCaptureBundle = nil
+            lastTranscriptURL = nil
+            publishDeletionState()
+            statusMessage = "Last capture moved to Trash"
+            return true
+
+        case let .failure(kind):
+            guard deletionLifecycle.settleFailure(kind, for: attempt) else { return false }
+            publishDeletionState()
+            statusMessage = deletionRecoveryStatus(prefix: "Deletion blocked", kind: kind)
+            return false
+        }
     }
 
     // MARK: - One-task lifecycle
@@ -1015,6 +1128,32 @@ final class FaceTimeCaptureManager: NSObject, ObservableObject {
 
     private func publishLifecycleState() {
         state = lifecycle.state
+    }
+
+    private func publishDeletionState() {
+        deletionState = deletionLifecycle.state
+    }
+
+    private func deletionRecoveryStatus(
+        prefix: String,
+        kind: CaptureDeletionRecoveryKind
+    ) -> String {
+        switch kind {
+        case .notIndexed:
+            return "\(prefix): the last capture is not indexed, so no deletion was confirmed. "
+                + "Its identity remains available for recovery and a confirmed retry."
+        case .retryable:
+            return "\(prefix): capture/index identity is retained for retry; "
+                + "some files may already be in Trash. Confirm Retry Move to Trash."
+        case .reconciliationRequired:
+            return "\(prefix): deletion could not be confirmed. "
+                + "Capture/index identity is retained for retry; some files may already be in "
+                + "Trash. Reconciliation and a confirmed retry are required."
+        case .invalidResult:
+            return "\(prefix): deletion returned an unexpected capture identity. "
+                + "Capture/index identity is retained for retry; some files may already be in "
+                + "Trash. Recovery is required."
+        }
     }
 
     private func incompleteStatus(prefix: String) -> String {
